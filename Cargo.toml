@@ -1,0 +1,30 @@
+[package]
+name = "rapid_notes_gpui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async-channel = "2.5"
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
+gpui_glass_ui = { path = "../gpui_glass_ui" }
+serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+tray-icon = { version = "0.19", default-features = false }
+global-hotkey = { version = "0.6", default-features = false }
+unicode-segmentation = "1.12"
+
+[profile.dev.package]
+gpui-pre = { opt-level = 3 }
+gpui-pre-platform = { opt-level = 3 }
+taffy = { opt-level = 3 }
+rustybuzz = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

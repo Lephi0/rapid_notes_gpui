@@ -1,0 +1,712 @@
+use gpui::{Font, Hsla, StrikethroughStyle, TextRun, UnderlineStyle, px};
+use gpui_glass_ui::{editor_font, GlassPalette};
+
+#[derive(Debug, Clone)]
+pub struct StyledMarkdownLine {
+    pub font_size: f32,
+    pub runs: Vec<TextRun>,
+    pub line_bg: Option<Hsla>,
+}
+
+fn plain_run(len: usize, font: Font, color: Hsla) -> TextRun {
+    TextRun {
+        len,
+        font,
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
+}
+
+fn push_run(runs: &mut Vec<TextRun>, len: usize, font: Font, color: Hsla) {
+    if len > 0 {
+        runs.push(plain_run(len, font, color));
+    }
+}
+
+/// Builds per-line GPUI `TextRun` lists with Markdown syntax styling while preserving exact
+/// 1-to-1 UTF-8 byte parity with each line's slice so cursor/selection offsets remain exact.
+pub fn build_markdown_lines(
+    text: &str,
+    font_family: &str,
+    base_font_size: f32,
+    palette: &GlassPalette,
+    highlight_enabled: bool,
+) -> Vec<StyledMarkdownLine> {
+    let reg_font = editor_font(font_family, false, false);
+    let bold_font = editor_font(font_family, true, false);
+    let italic_font = editor_font(font_family, false, true);
+
+    if !highlight_enabled {
+        return text
+            .split('\n')
+            .map(|raw_line| {
+                let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                let runs = if line.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![plain_run(line.len(), reg_font.clone(), palette.primary_text)]
+                };
+                StyledMarkdownLine {
+                    font_size: base_font_size,
+                    runs,
+                    line_bg: None,
+                }
+            })
+            .collect();
+    }
+
+    let mut out = Vec::new();
+    let mut in_code_fence = false;
+
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim_start();
+        let leading_len = line.len() - trimmed.len();
+        let mut runs = Vec::new();
+
+        if trimmed.starts_with("```") {
+            if !line.is_empty() {
+                runs.push(TextRun {
+                    len: line.len(),
+                    font: reg_font.clone(),
+                    color: palette.syntax_muted,
+                    background_color: Some(palette.code_bg),
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            out.push(StyledMarkdownLine {
+                font_size: (base_font_size * 0.92).max(9.0),
+                runs,
+                line_bg: Some(palette.code_bg),
+            });
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+
+        if in_code_fence {
+            if !line.is_empty() {
+                runs.push(TextRun {
+                    len: line.len(),
+                    font: reg_font.clone(),
+                    color: palette.secondary_text,
+                    background_color: Some(palette.code_bg),
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            out.push(StyledMarkdownLine {
+                font_size: (base_font_size * 0.94).max(9.0),
+                runs,
+                line_bg: Some(palette.code_bg),
+            });
+            continue;
+        }
+
+        if let Some(prefix_len) = heading_prefix_len(trimmed) {
+            let hashes = trimmed[..prefix_len].trim_end().len();
+            let scale = match hashes {
+                1 => 1.22,
+                2 => 1.14,
+                _ => 1.07,
+            };
+            let h_size = (base_font_size * scale).round();
+            push_run(&mut runs, leading_len, bold_font.clone(), palette.primary_text);
+            push_run(&mut runs, prefix_len, reg_font.clone(), palette.syntax_muted);
+            append_inline_markdown(
+                &mut runs,
+                &trimmed[prefix_len..],
+                font_family,
+                palette,
+                true,
+                palette.primary_text,
+            );
+            out.push(StyledMarkdownLine {
+                font_size: h_size,
+                runs,
+                line_bg: None,
+            });
+            continue;
+        }
+
+        if is_horizontal_rule(trimmed) {
+            push_run(&mut runs, line.len(), reg_font.clone(), palette.syntax_muted);
+            out.push(StyledMarkdownLine {
+                font_size: base_font_size,
+                runs,
+                line_bg: None,
+            });
+            continue;
+        }
+
+        if trimmed.starts_with('>') {
+            let prefix_len = if trimmed.starts_with("> ") { 2 } else { 1 };
+            push_run(&mut runs, leading_len, reg_font.clone(), palette.primary_text);
+            push_run(&mut runs, prefix_len, bold_font.clone(), palette.accent_fill);
+            push_run(
+                &mut runs,
+                trimmed.len().saturating_sub(prefix_len),
+                italic_font.clone(),
+                palette.secondary_text,
+            );
+            out.push(StyledMarkdownLine {
+                font_size: base_font_size,
+                runs,
+                line_bg: None,
+            });
+            continue;
+        }
+
+        if let Some((marker_len, checked)) = checklist_prefix_len(trimmed) {
+            push_run(&mut runs, leading_len, reg_font.clone(), palette.primary_text);
+            let marker_color = if checked {
+                palette.success_text
+            } else {
+                palette.accent_text
+            };
+            push_run(&mut runs, marker_len, bold_font.clone(), marker_color);
+            let text_color = if checked {
+                palette.muted_text
+            } else {
+                palette.primary_text
+            };
+            append_inline_markdown(
+                &mut runs,
+                &trimmed[marker_len..],
+                font_family,
+                palette,
+                false,
+                text_color,
+            );
+            out.push(StyledMarkdownLine {
+                font_size: base_font_size,
+                runs,
+                line_bg: None,
+            });
+            continue;
+        }
+
+        if let Some(marker_len) = list_prefix_len(trimmed) {
+            push_run(&mut runs, leading_len, reg_font.clone(), palette.primary_text);
+            push_run(&mut runs, marker_len, bold_font.clone(), palette.accent_text);
+            append_inline_markdown(
+                &mut runs,
+                &trimmed[marker_len..],
+                font_family,
+                palette,
+                false,
+                palette.primary_text,
+            );
+            out.push(StyledMarkdownLine {
+                font_size: base_font_size,
+                runs,
+                line_bg: None,
+            });
+            continue;
+        }
+
+        append_inline_markdown(
+            &mut runs,
+            line,
+            font_family,
+            palette,
+            false,
+            palette.primary_text,
+        );
+        out.push(StyledMarkdownLine {
+            font_size: base_font_size,
+            runs,
+            line_bg: None,
+        });
+    }
+
+    out
+}
+
+fn heading_prefix_len(trimmed: &str) -> Option<usize> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+        Some(hashes + 1)
+    } else {
+        None
+    }
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let first = trimmed.as_bytes()[0];
+    matches!(first, b'-' | b'*' | b'_')
+        && trimmed
+            .bytes()
+            .filter(|&b| b != b' ')
+            .all(|b| b == first)
+        && trimmed.bytes().filter(|&b| b == first).count() >= 3
+}
+
+fn checklist_prefix_len(trimmed: &str) -> Option<(usize, bool)> {
+    for prefix in ["- [ ] ", "* [ ] "] {
+        if trimmed.starts_with(prefix) {
+            return Some((prefix.len(), false));
+        }
+    }
+    for prefix in ["- [x] ", "- [X] ", "* [x] ", "* [X] "] {
+        if trimmed.starts_with(prefix) {
+            return Some((prefix.len(), true));
+        }
+    }
+    if matches!(trimmed, "- [ ]" | "* [ ]") {
+        return Some((5, false));
+    }
+    if matches!(trimmed, "- [x]" | "- [X]" | "* [x]" | "* [X]") {
+        return Some((5, true));
+    }
+    None
+}
+
+fn list_prefix_len(trimmed: &str) -> Option<usize> {
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+        return Some(2);
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 && trimmed[digits..].starts_with(". ") {
+        return Some(digits + 2);
+    }
+    None
+}
+
+fn append_inline_markdown(
+    runs: &mut Vec<TextRun>,
+    line: &str,
+    font_family: &str,
+    palette: &GlassPalette,
+    force_bold: bool,
+    base_color: Hsla,
+) {
+    let reg_font = editor_font(font_family, false, false);
+    let bold_font = editor_font(font_family, true, false);
+    let italic_font = editor_font(font_family, false, true);
+    let base_font = if force_bold {
+        bold_font.clone()
+    } else {
+        reg_font.clone()
+    };
+
+    let mut i = 0;
+    while i < line.len() {
+        let rest = &line[i..];
+
+        if rest.starts_with('`') {
+            if let Some(end_rel) = rest[1..].find('`') {
+                let code_end = i + 1 + end_rel + 1;
+                push_run(runs, 1, reg_font.clone(), palette.syntax_muted);
+                let inner_len = (code_end - 1) - (i + 1);
+                if inner_len > 0 {
+                    runs.push(TextRun {
+                        len: inner_len,
+                        font: reg_font.clone(),
+                        color: palette.primary_text,
+                        background_color: Some(palette.code_bg),
+                        underline: None,
+                        strikethrough: None,
+                    });
+                }
+                push_run(runs, 1, reg_font.clone(), palette.syntax_muted);
+                i = code_end;
+                continue;
+            }
+        }
+
+        if rest.starts_with("**") && rest.len() > 4 {
+            if let Some(end_rel) = rest[2..].find("**") {
+                if end_rel > 0 {
+                    let end = i + 2 + end_rel + 2;
+                    push_run(runs, 2, reg_font.clone(), palette.syntax_muted);
+                    push_run(runs, end - 2 - (i + 2), bold_font.clone(), base_color);
+                    push_run(runs, 2, reg_font.clone(), palette.syntax_muted);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        if rest.starts_with("~~") && rest.len() > 4 {
+            if let Some(end_rel) = rest[2..].find("~~") {
+                if end_rel > 0 {
+                    let end = i + 2 + end_rel + 2;
+                    push_run(runs, 2, reg_font.clone(), palette.syntax_muted);
+                    let inner_len = end - 2 - (i + 2);
+                    if inner_len > 0 {
+                        runs.push(TextRun {
+                            len: inner_len,
+                            font: base_font.clone(),
+                            color: palette.muted_text,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: Some(StrikethroughStyle {
+                                thickness: px(1.0),
+                                color: Some(palette.muted_text),
+                            }),
+                        });
+                    }
+                    push_run(runs, 2, reg_font.clone(), palette.syntax_muted);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        if rest.starts_with('*') && !rest.starts_with("**") && rest.len() > 2 {
+            if let Some(end_rel) = rest[1..].find('*') {
+                if end_rel > 0 {
+                    let end = i + 1 + end_rel + 1;
+                    push_run(runs, 1, reg_font.clone(), palette.syntax_muted);
+                    push_run(runs, end - 1 - (i + 1), italic_font.clone(), base_color);
+                    push_run(runs, 1, reg_font.clone(), palette.syntax_muted);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        if rest.starts_with('[') {
+            if let Some(close_bracket) = rest.find("](") {
+                if let Some(close_paren_rel) = rest[close_bracket + 2..].find(')') {
+                    let label_start = i + 1;
+                    let label_end = i + close_bracket;
+                    let url_start = label_end + 2;
+                    let url_end = url_start + close_paren_rel;
+                    push_run(runs, label_start - i, reg_font.clone(), palette.syntax_muted);
+                    let label_len = label_end - label_start;
+                    if label_len > 0 {
+                        runs.push(TextRun {
+                            len: label_len,
+                            font: base_font.clone(),
+                            color: palette.link_text,
+                            background_color: None,
+                            underline: Some(UnderlineStyle {
+                                thickness: px(1.0),
+                                color: Some(palette.link_text),
+                                wavy: false,
+                            }),
+                            strikethrough: None,
+                        });
+                    }
+                    push_run(
+                        runs,
+                        (url_end + 1) - label_end,
+                        reg_font.clone(),
+                        palette.syntax_muted,
+                    );
+                    i = url_end + 1;
+                    continue;
+                }
+            }
+        }
+
+        if rest.starts_with("https://") || rest.starts_with("http://") {
+            let url_len = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>'))
+                .unwrap_or(rest.len());
+            if url_len > 0 {
+                runs.push(TextRun {
+                    len: url_len,
+                    font: base_font.clone(),
+                    color: palette.link_text,
+                    background_color: None,
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.0),
+                        color: Some(palette.link_text),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                });
+            }
+            i += url_len;
+            continue;
+        }
+
+        let next_trigger = rest[1..]
+            .char_indices()
+            .find(|&(_, c)| matches!(c, '`' | '*' | '~' | '[' | 'h'))
+            .map_or(line.len(), |(offset, _)| i + 1 + offset);
+
+        push_run(runs, next_trigger - i, base_font.clone(), base_color);
+        i = next_trigger;
+    }
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(b, _)| b)
+}
+
+fn byte_to_char_idx(s: &str, byte_idx: usize) -> usize {
+    s[..byte_idx.min(s.len())].chars().count()
+}
+
+/// Smart Enter continuation for lists and checklists.
+/// Returns `Some(new_cursor_char_idx)` if handled (caller should NOT insert plain Enter again).
+pub fn handle_smart_enter(content: &mut String, cursor_char_idx: usize) -> Option<usize> {
+    let cursor_byte = char_to_byte_idx(content, cursor_char_idx);
+    let line_start = content[..cursor_byte].rfind('\n').map_or(0, |p| p + 1);
+    let before_cursor = &content[line_start..cursor_byte];
+    let after_on_line = content[cursor_byte..]
+        .find('\n')
+        .map_or(&content[cursor_byte..], |p| &content[cursor_byte..cursor_byte + p]);
+
+    let leading_spaces: String = before_cursor
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let trimmed = &before_cursor[leading_spaces.len()..];
+
+    let (prefix_len, next_prefix) = if trimmed.starts_with("- [ ] ")
+        || trimmed.starts_with("- [x] ")
+        || trimmed.starts_with("- [X] ")
+    {
+        (6usize, format!("{leading_spaces}- [ ] "))
+    } else if trimmed.starts_with("- ") {
+        (2usize, format!("{leading_spaces}- "))
+    } else if trimmed.starts_with("* ") {
+        (2usize, format!("{leading_spaces}* "))
+    } else {
+        let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && trimmed[digits..].starts_with(". ") {
+            let num: usize = trimmed[..digits].parse().unwrap_or(1);
+            (digits + 2, format!("{leading_spaces}{}. ", num + 1))
+        } else {
+            return None;
+        }
+    };
+
+    if trimmed.len() == prefix_len && after_on_line.trim().is_empty() {
+        let line_end = line_start + before_cursor.len() + after_on_line.len();
+        content.replace_range(line_start..line_end, "");
+        return Some(byte_to_char_idx(content, line_start));
+    }
+
+    let insertion = format!("\n{next_prefix}");
+    content.insert_str(cursor_byte, &insertion);
+    let new_byte = cursor_byte + insertion.len();
+    Some(byte_to_char_idx(content, new_byte))
+}
+
+/// Toggles `- [ ] ` <-> `- [x] ` (including `* ` bullets and bare end-of-line checkboxes)
+/// on the cursor's current line, or adds `- [ ] ` if plain text.
+pub fn toggle_checklist_at_cursor(content: &mut String, cursor_char_idx: usize) -> usize {
+    let cursor_byte = char_to_byte_idx(content, cursor_char_idx);
+    let line_start = content[..cursor_byte].rfind('\n').map_or(0, |p| p + 1);
+    let line_end = content[cursor_byte..]
+        .find('\n')
+        .map_or(content.len(), |p| cursor_byte + p);
+    let line = content[line_start..line_end].to_string();
+    let indent_len = line.len() - line.trim_start().len();
+    let indent = &line[..indent_len];
+    let rest = &line[indent_len..];
+
+    let (replacement, byte_delta): (String, isize) =
+        if let Some((prefix_len, checked)) = checklist_prefix_len(rest) {
+            let bullet = &rest[..1];
+            let mark = if checked { ' ' } else { 'x' };
+            let sep = if prefix_len == 6 { " " } else { "" };
+            let after = &rest[prefix_len..];
+            (format!("{indent}{bullet} [{mark}]{sep}{after}"), 0)
+        } else if let Some(after) = rest.strip_prefix("- ") {
+            (format!("{indent}- [ ] {after}"), 4)
+        } else if let Some(after) = rest.strip_prefix("* ") {
+            (format!("{indent}- [ ] {after}"), 4)
+        } else {
+            (format!("{indent}- [ ] {rest}"), 6)
+        };
+
+    content.replace_range(line_start..line_end, &replacement);
+    let new_byte = ((cursor_byte as isize + byte_delta).max(line_start as isize)) as usize;
+    byte_to_char_idx(content, new_byte.min(content.len()))
+}
+
+/// Wraps `[start_char, end_char]` (or inserts empty delimiters at cursor) with `prefix`/`suffix`.
+pub fn wrap_selection(
+    content: &mut String,
+    start_char: usize,
+    end_char: usize,
+    prefix: &str,
+    suffix: &str,
+) -> (usize, usize) {
+    let (a, b) = if start_char <= end_char {
+        (start_char, end_char)
+    } else {
+        (end_char, start_char)
+    };
+    let start_byte = char_to_byte_idx(content, a);
+    let end_byte = char_to_byte_idx(content, b);
+
+    if a == b {
+        let both = format!("{prefix}{suffix}");
+        content.insert_str(start_byte, &both);
+        let inner = a + prefix.chars().count();
+        (inner, inner)
+    } else {
+        let selected = content[start_byte..end_byte].to_string();
+        let replaced = format!("{prefix}{selected}{suffix}");
+        content.replace_range(start_byte..end_byte, &replaced);
+        let p_chars = prefix.chars().count();
+        (a + p_chars, b + p_chars)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChecklistBoxSpan {
+    pub line_idx: usize,
+    pub box_start_char: usize,
+    pub box_end_char: usize,
+    pub after_prefix_char: usize,
+    pub state_byte: usize,
+    pub checked: bool,
+    /// Byte offset of `[` within this line (relative to line start).
+    pub box_start_in_line_byte: usize,
+    /// Byte offset immediately after `]` within this line (relative to line start).
+    pub box_end_in_line_byte: usize,
+}
+
+/// Finds all Markdown task-list checkboxes outside fenced code blocks in `content`.
+pub fn find_checklist_boxes(content: &str) -> Vec<ChecklistBoxSpan> {
+    let mut boxes = Vec::new();
+    let mut in_code_fence = false;
+    let mut line_start_byte = 0usize;
+    let mut line_start_char = 0usize;
+
+    for (line_idx, raw_line) in content.split_inclusive('\n').enumerate() {
+        let cur_byte = line_start_byte;
+        let cur_char = line_start_char;
+        line_start_byte += raw_line.len();
+        line_start_char += raw_line.chars().count();
+
+        let line_body = raw_line
+            .strip_suffix("\r\n")
+            .or_else(|| raw_line.strip_suffix('\n'))
+            .unwrap_or(raw_line);
+        let trimmed = line_body.trim_start();
+        let leading_bytes = line_body.len() - trimmed.len();
+        let leading_chars = line_body[..leading_bytes].chars().count();
+
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence {
+            continue;
+        }
+
+        if let Some((prefix_len, checked)) = checklist_prefix_len(trimmed) {
+            let box_start_char = cur_char + leading_chars + 2;
+            let box_start_in_line_byte = leading_bytes + 2;
+            boxes.push(ChecklistBoxSpan {
+                line_idx,
+                box_start_char,
+                box_end_char: box_start_char + 3,
+                after_prefix_char: cur_char + leading_chars + prefix_len,
+                state_byte: cur_byte + leading_bytes + 3,
+                checked,
+                box_start_in_line_byte,
+                box_end_in_line_byte: box_start_in_line_byte + 3,
+            });
+        }
+    }
+
+    boxes
+}
+
+/// Toggles the ASCII state byte (`' '` <-> `'x'`, or `'X'` -> `' '`) inside `[...]` at `state_byte`.
+pub fn toggle_checklist_box_at_byte(content: &mut String, state_byte: usize) -> bool {
+    let bytes = content.as_bytes();
+    if state_byte == 0 || state_byte + 1 >= bytes.len() {
+        return false;
+    }
+    if bytes[state_byte - 1] != b'[' || bytes[state_byte + 1] != b']' {
+        return false;
+    }
+    let replacement = match bytes[state_byte] {
+        b' ' => "x",
+        b'x' | b'X' => " ",
+        _ => return false,
+    };
+    content.replace_range(state_byte..state_byte + 1, replacement);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_markdown_lines_preserve_exact_bytes() {
+        let sample = "# Title\n\n## Section **bold** *italic* `code` ~~strike~~\n- [ ] Task one\n- [x] Done\n- [ ]\n> Quote [link](https://example.com)\n```\ncode block\n```\n";
+        let palette = GlassPalette::for_theme(false);
+        let styled = build_markdown_lines(sample, "Courier New", 15.0, &palette, true);
+        let raw_lines: Vec<&str> = sample.split('\n').collect();
+        assert_eq!(styled.len(), raw_lines.len());
+
+        for (line_styled, raw) in styled.iter().zip(raw_lines.iter()) {
+            let line = raw.strip_suffix('\r').unwrap_or(raw);
+            let sum_bytes: usize = line_styled.runs.iter().map(|r| r.len).sum();
+            assert_eq!(sum_bytes, line.len(), "byte mismatch on line: {line:?}");
+        }
+    }
+
+    #[test]
+    fn test_smart_enter_and_checklist_toggle() {
+        let mut s = "- [ ] First".to_string();
+        let len0 = s.chars().count();
+        let pos = handle_smart_enter(&mut s, len0).unwrap();
+        assert_eq!(s, "- [ ] First\n- [ ] ");
+        assert_eq!(pos, s.chars().count());
+
+        let pos2 = handle_smart_enter(&mut s, pos).unwrap();
+        assert_eq!(s, "- [ ] First\n");
+        assert_eq!(pos2, s.chars().count());
+
+        let mut item = "Buy coffee".to_string();
+        let c1 = toggle_checklist_at_cursor(&mut item, 3);
+        assert_eq!(item, "- [ ] Buy coffee");
+        assert_eq!(c1, 9);
+        toggle_checklist_at_cursor(&mut item, c1);
+        assert_eq!(item, "- [x] Buy coffee");
+
+        let mut bare = "  * [X]".to_string();
+        let c2 = toggle_checklist_at_cursor(&mut bare, 2);
+        assert_eq!(bare, "  * [ ]");
+        assert_eq!(c2, 2);
+        toggle_checklist_at_cursor(&mut bare, c2);
+        assert_eq!(bare, "  * [x]");
+    }
+
+    #[test]
+    fn test_find_checklist_boxes_offsets_and_code_fences() {
+        let doc = "Café — note\n  - [ ] First\n* [x] Second\n```\n- [ ] inside fence\n```\n- [X] Upper\n- [ ]nospace\n- [ ]";
+        let boxes = find_checklist_boxes(doc);
+        assert_eq!(boxes.len(), 4);
+
+        assert_eq!(boxes[0].line_idx, 1);
+        assert_eq!(boxes[0].box_start_char, 12 + 2 + 2);
+        assert_eq!(boxes[0].box_end_char, boxes[0].box_start_char + 3);
+        assert_eq!(boxes[0].after_prefix_char, 12 + 2 + 6);
+        assert_eq!(boxes[0].state_byte, 15 + 2 + 3);
+        assert!(!boxes[0].checked);
+        assert_eq!(&doc[boxes[0].state_byte..boxes[0].state_byte + 1], " ");
+
+        assert_eq!(boxes[1].line_idx, 2);
+        assert!(boxes[1].checked);
+        assert_eq!(&doc[boxes[1].state_byte..boxes[1].state_byte + 1], "x");
+
+        assert_eq!(boxes[2].line_idx, 6);
+        assert!(boxes[2].checked);
+        assert_eq!(&doc[boxes[2].state_byte..boxes[2].state_byte + 1], "X");
+
+        assert_eq!(boxes[3].line_idx, 8);
+    }
+}

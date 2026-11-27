@@ -1,0 +1,4 @@
+/target
+Cargo.lock
+rapid_notes_config.json
+notes/
