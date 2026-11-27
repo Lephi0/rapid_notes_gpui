@@ -172,7 +172,7 @@ Fast, translucent Windows scratchpad — every note is a local .md file.
 ## Quick Shortcuts
 - **Win+Shift+A**: Summon anywhere (auto-hides to tray when out of focus)
 - **Alt + Scroll**: Flip horizontally between notes
-- **Alt+A**: Half-screen At-a-Glance grid overlay
+- **Alt+A**: At-a-Glance notes flyout
 - **Ctrl+N**: New note   |   **Ctrl+,**: Settings
 
 ## Checklist & Inline Math

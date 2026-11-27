@@ -12,31 +12,32 @@ mod tray;
 use config::{AppConfig, OpenMonitor};
 use editor::MarkdownEditor;
 use gpui::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Point, QuitMode, Render, ScrollDelta,
-    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledText, TextRun, WeakEntity,
-    Window, WindowControlArea, WindowHandle, div, point, prelude::FluentBuilder as _, px, size,
+    AnyElement, App, AppContext as _, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle,
+    Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Point, QuitMode, Render,
+    RenderImage, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
+    StyledText, WeakEntity, Window, WindowControlArea, WindowHandle, canvas, div, point,
+    prelude::FluentBuilder as _, px, size,
 };
 use gpui_glass_ui::{
-    compute_overlay_rect_in_work_area, configure_tray_only_window, extract_hwnd, flush_dwm,
-    focus_window, get_cursor_monitor_work_area_px, get_foreground_hwnd,
+    capture_blurred_work_area_image, configure_tray_only_window, editor_font, extract_hwnd,
+    flush_dwm, focus_window, get_cursor_monitor_work_area_px, get_foreground_hwnd,
     get_monitor_work_area_for_hwnd, get_primary_monitor_work_area_px, get_window_pos_px,
-    glass_surface_container, glass_window_options, hide_window, is_pos_on_any_monitor,
-    is_window_foreground, is_windows_light_theme, position_window_px_no_activate,
-    prepare_window_cloaked_at_px, register_glass_fonts, resize_window_px,
-    resolve_window_pos_in_work_area, set_window_always_on_top, set_window_cloaked,
-    set_window_pos_px_checked, show_window_at_px, show_window_to_front, trim_process_working_set,
-    ui_font, unregister_raw_keyboard_input, wake_cloaked_window, with_alpha, BackgroundMode,
-    GlassButton, GlassCard, GlassGridCard, GlassIcon, GlassIconButton, GlassIconKind,
-    GlassPaginationDots, GlassStyle, GlassTextInput, GlassTintPreset, GlassToastPill,
-    GlassWindowBackdrop,
+    glass_background_pattern_layer, glass_surface_container, glass_window_options, hide_window,
+    is_pos_on_any_monitor, is_window_foreground, is_windows_light_theme,
+    position_window_px_no_activate, prepare_window_cloaked_at_px, register_glass_fonts,
+    resize_window_px, resolve_window_pos_in_work_area, rgba_u8, set_window_always_on_top,
+    set_window_cloaked, set_window_pos_px_checked, show_window_at_px, show_window_to_front,
+    trim_process_working_set, ui_font, unregister_raw_keyboard_input, wake_cloaked_window,
+    with_alpha, BackgroundMode, GlassBackgroundPattern, GlassButton, GlassCard, GlassIcon,
+    GlassIconButton, GlassIconKind, GlassPaginationDots, GlassStyle, GlassTextInput,
+    GlassTintPreset, GlassToastPill, GlassWindowBackdrop,
 };
 use keybinds::{
     match_in_app_action, normalize_shortcut, GlobalHotkeyController, InAppAction,
     ScrollNoteSwitcher, SharedWakeState,
 };
-use markdown::build_markdown_lines;
+use markdown::{build_markdown_lines, StyledMarkdownLine};
 use notes::{format_relative_time, word_and_char_count, NoteStore};
 use settings_view::{
     RecordingTarget, SettingsAction, SettingsSharedState, SettingsTab, SettingsWindowView,
@@ -54,13 +55,189 @@ const TOP_BAR_HEIGHT: f32 = 44.0;
 const BOTTOM_BAR_HEIGHT: f32 = 42.0;
 const TOP_BAR_BUTTON_SIZE: f32 = 32.0;
 const BOTTOM_BAR_BUTTON_SIZE: f32 = 30.0;
-const GRID_HEADER_HEIGHT: f32 = 48.0;
+const GRID_OUTER_PAD: f32 = 32.0;
+const GRID_CARD_GAP: f32 = 24.0;
+const GRID_FLYOUT_OPEN_SECS: f32 = 0.24;
+const GRID_FLYOUT_CLOSE_SECS: f32 = 0.24;
+const GRID_FLYOUT_STAGGER_SECS: f32 = 0.018;
+const GRID_FLYOUT_MAX_STAGGER_SECS: f32 = 0.072;
 const SLIDE_ANIM_SECS: f32 = 0.16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
     Editor,
     Grid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GridAnimPhase {
+    PendingOpen,
+    Opening { started_at: Instant },
+    Idle,
+    Closing {
+        started_at: Instant,
+        focus_editor: bool,
+        anchor_card_idx: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GridLayout {
+    card_w: f32,
+    card_h: f32,
+    cols: usize,
+    rows: usize,
+    start_x: f32,
+    start_y: f32,
+    content_h: f32,
+    max_scroll_y: f32,
+}
+
+impl GridLayout {
+    fn compute(viewport_w: f32, viewport_h: f32, editor_size: [f32; 2], total_cards: usize) -> Self {
+        let total = total_cards.max(1);
+        let card_w = editor_size[0].min((viewport_w - GRID_OUTER_PAD * 2.0).max(240.0));
+        let card_h = editor_size[1].min((viewport_h - GRID_OUTER_PAD * 2.0).max(200.0));
+        let avail_w = (viewport_w - GRID_OUTER_PAD * 2.0).max(card_w);
+        let max_cols =
+            ((avail_w + GRID_CARD_GAP) / (card_w + GRID_CARD_GAP)).floor().max(1.0) as usize;
+        let cols = max_cols.min(total);
+        let rows = total.div_ceil(cols);
+        let grid_w = cols as f32 * card_w + cols.saturating_sub(1) as f32 * GRID_CARD_GAP;
+        let grid_h = rows as f32 * card_h + rows.saturating_sub(1) as f32 * GRID_CARD_GAP;
+        let start_x = ((viewport_w - grid_w) * 0.5).max(GRID_OUTER_PAD);
+        let content_h = grid_h + GRID_OUTER_PAD * 2.0;
+        let max_scroll_y = (content_h - viewport_h).max(0.0);
+        let start_y = if max_scroll_y <= 0.0 {
+            (viewport_h - grid_h) * 0.5
+        } else {
+            GRID_OUTER_PAD
+        };
+
+        Self {
+            card_w,
+            card_h,
+            cols,
+            rows,
+            start_x,
+            start_y,
+            content_h,
+            max_scroll_y,
+        }
+    }
+
+    fn card_target_pos(&self, idx: usize) -> [f32; 2] {
+        let r = idx / self.cols;
+        let c = idx % self.cols;
+        [
+            self.start_x + c as f32 * (self.card_w + GRID_CARD_GAP),
+            self.start_y + r as f32 * (self.card_h + GRID_CARD_GAP),
+        ]
+    }
+
+    fn initial_scroll_y_for(&self, active_idx: usize, viewport_h: f32) -> f32 {
+        if self.max_scroll_y <= 0.0 {
+            return 0.0;
+        }
+        let center_y = self.card_target_pos(active_idx)[1] + self.card_h * 0.5;
+        (center_y - viewport_h * 0.5).clamp(0.0, self.max_scroll_y)
+    }
+
+    fn scroll_y_to_reveal(&self, idx: usize, current_scroll_y: f32, viewport_h: f32) -> f32 {
+        if self.max_scroll_y <= 0.0 {
+            return 0.0;
+        }
+        let card_top = self.card_target_pos(idx)[1];
+        let card_bottom = card_top + self.card_h;
+        let view_top = current_scroll_y + GRID_OUTER_PAD;
+        let view_bottom = current_scroll_y + viewport_h - GRID_OUTER_PAD;
+        let next = if card_top < view_top {
+            card_top - GRID_OUTER_PAD
+        } else if card_bottom > view_bottom {
+            card_bottom - viewport_h + GRID_OUTER_PAD
+        } else {
+            current_scroll_y
+        };
+        next.clamp(0.0, self.max_scroll_y)
+    }
+}
+
+fn compute_grid_card_motion(
+    phase: GridAnimPhase,
+    elapsed_secs: f32,
+    idx: usize,
+    anchor_idx: usize,
+    origin: [f32; 2],
+    target: [f32; 2],
+) -> ([f32; 2], f32) {
+    match phase {
+        GridAnimPhase::PendingOpen => {
+            let alpha = if idx == anchor_idx { 1.0 } else { 0.0 };
+            (origin, alpha)
+        }
+        GridAnimPhase::Opening { .. } => {
+            let dist = idx.abs_diff(anchor_idx);
+            let delay = if idx == anchor_idx {
+                0.0
+            } else {
+                (dist as f32 * GRID_FLYOUT_STAGGER_SECS).min(GRID_FLYOUT_MAX_STAGGER_SECS)
+            };
+            let t = ((elapsed_secs - delay) / GRID_FLYOUT_OPEN_SECS).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let pos = [
+                origin[0] + (target[0] - origin[0]) * eased,
+                origin[1] + (target[1] - origin[1]) * eased,
+            ];
+            let alpha = if idx == anchor_idx {
+                1.0
+            } else {
+                (t * 1.45).clamp(0.0, 1.0)
+            };
+            (pos, alpha)
+        }
+        GridAnimPhase::Idle => (target, 1.0),
+        GridAnimPhase::Closing { anchor_card_idx, .. } => {
+            let total_span = GRID_FLYOUT_OPEN_SECS + GRID_FLYOUT_MAX_STAGGER_SECS;
+            let close_span = (GRID_FLYOUT_CLOSE_SECS + GRID_FLYOUT_MAX_STAGGER_SECS).max(0.001);
+            let reverse_elapsed =
+                (total_span - elapsed_secs * (total_span / close_span)).clamp(0.0, total_span);
+            let dist = idx.abs_diff(anchor_card_idx);
+            let delay = if idx == anchor_card_idx {
+                0.0
+            } else {
+                (dist as f32 * GRID_FLYOUT_STAGGER_SECS).min(GRID_FLYOUT_MAX_STAGGER_SECS)
+            };
+            let t = ((reverse_elapsed - delay) / GRID_FLYOUT_OPEN_SECS).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let pos = [
+                origin[0] + (target[0] - origin[0]) * eased,
+                origin[1] + (target[1] - origin[1]) * eased,
+            ];
+            let alpha = if idx == anchor_card_idx {
+                1.0
+            } else {
+                (t * 1.45).clamp(0.0, 1.0)
+            };
+            (pos, alpha)
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GridPreviewCacheKey {
+    notes_version: u64,
+    font_family: String,
+    font_size_bits: u32,
+    markdown_highlighting: bool,
+    is_light: bool,
+    max_lines: usize,
+}
+
+struct CachedGridNotePreview {
+    is_empty: bool,
+    words: usize,
+    chars: usize,
+    lines: Vec<(SharedString, StyledMarkdownLine)>,
 }
 
 async fn race_wake_or_timer<F1: Future, F2: Future>(f1: F1, f2: F2) {
@@ -136,6 +313,15 @@ struct RapidNotesApp {
     search_open: bool,
     search_input: Entity<GlassTextInput>,
     grid_selected_idx: usize,
+    grid_origin_logical: [f32; 2],
+    grid_scroll_y: f32,
+    grid_anim_phase: GridAnimPhase,
+    grid_hovered_idx: Option<usize>,
+    grid_keyboard_nav: bool,
+    grid_backdrop_image: Option<Arc<RenderImage>>,
+    notes_version: u64,
+    grid_preview_cache_key: Option<GridPreviewCacheKey>,
+    grid_preview_cache: Vec<CachedGridNotePreview>,
 
     // Editor & animations
     editor: Entity<MarkdownEditor>,
@@ -249,6 +435,7 @@ impl RapidNotesApp {
                             note.content = new_text.to_string();
                             note.dirty = true;
                             app.notes_dirty_since = Some(Instant::now());
+                            app.notes_version = app.notes_version.wrapping_add(1);
                             cx.notify();
                         }
                     });
@@ -307,6 +494,15 @@ impl RapidNotesApp {
             search_open: false,
             search_input,
             grid_selected_idx,
+            grid_origin_logical: [0.0, 0.0],
+            grid_scroll_y: 0.0,
+            grid_anim_phase: GridAnimPhase::Idle,
+            grid_hovered_idx: None,
+            grid_keyboard_nav: false,
+            grid_backdrop_image: None,
+            notes_version: 0,
+            grid_preview_cache_key: None,
+            grid_preview_cache: Vec::new(),
             editor: editor.clone(),
             slide_started_at: None,
             slide_dir: 0.0,
@@ -356,6 +552,7 @@ impl RapidNotesApp {
                     {
                         Some(Duration::from_millis(16))
                     } else if app.slide_started_at.is_some()
+                        || app.is_grid_animating()
                         || app.focus_retry_remaining > 0
                         || app.toast.is_some()
                     {
@@ -401,6 +598,10 @@ impl RapidNotesApp {
         app
     }
 
+    fn is_grid_animating(&self) -> bool {
+        self.view_mode == ViewMode::Grid && !matches!(self.grid_anim_phase, GridAnimPhase::Idle)
+    }
+
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.wake_state.take_wake_pending();
         if self.handle_os_events(window, cx) {
@@ -429,6 +630,13 @@ impl RapidNotesApp {
                 self.ensure_dwm_synced();
                 flush_dwm();
                 set_window_cloaked(self.hwnd, false);
+                if self.view_mode == ViewMode::Grid
+                    && self.grid_anim_phase == GridAnimPhase::PendingOpen
+                {
+                    self.grid_anim_phase = GridAnimPhase::Opening {
+                        started_at: Instant::now(),
+                    };
+                }
                 if is_window_foreground(self.hwnd) {
                     self.had_focus_since_show = true;
                     self.focus_retry_remaining = 0;
@@ -437,6 +645,27 @@ impl RapidNotesApp {
             }
         } else {
             self.ensure_window_size_synced(window);
+        }
+
+        if self.view_mode == ViewMode::Grid {
+            match self.grid_anim_phase {
+                GridAnimPhase::Opening { started_at }
+                    if started_at.elapsed().as_secs_f32()
+                        >= GRID_FLYOUT_OPEN_SECS + GRID_FLYOUT_MAX_STAGGER_SECS =>
+                {
+                    self.grid_anim_phase = GridAnimPhase::Idle;
+                }
+                GridAnimPhase::Closing {
+                    started_at,
+                    focus_editor,
+                    ..
+                } if started_at.elapsed().as_secs_f32()
+                    >= GRID_FLYOUT_CLOSE_SECS + GRID_FLYOUT_MAX_STAGGER_SECS =>
+                {
+                    self.finish_exit_grid_mode(focus_editor, window, cx);
+                }
+                _ => {}
+            }
         }
 
         if self.startup_frames < 5 {
@@ -461,6 +690,7 @@ impl RapidNotesApp {
         if self.uncloak_frames_remaining > 0
             || self.startup_frames < 5
             || self.slide_started_at.is_some()
+            || self.is_grid_animating()
             || self.toast.is_some()
             || self.nav_flash_until.is_some()
             || just_cloaked
@@ -530,8 +760,11 @@ impl RapidNotesApp {
             self.windows_is_light = is_windows_light_theme();
         }
         let is_light = self.current_glass_style().is_light();
-        self.backdrop
-            .sync(self.hwnd, BackgroundMode::FrostedGlass, is_light);
+        let mode = match self.view_mode {
+            ViewMode::Editor => BackgroundMode::FrostedGlass,
+            ViewMode::Grid => BackgroundMode::Transparent,
+        };
+        self.backdrop.sync(self.hwnd, mode, is_light);
     }
 
     fn ensure_window_size_synced(&mut self, window: &mut Window) {
@@ -584,12 +817,23 @@ impl RapidNotesApp {
         let _ = self.config.save();
     }
 
+    fn clear_grid_backdrop_image(&mut self, window: &mut Window) {
+        if let Some(img) = self.grid_backdrop_image.take() {
+            let _ = window.drop_image(img);
+        }
+    }
+
     fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_dirty_notes_and_config();
 
         if self.view_mode == ViewMode::Grid {
             self.view_mode = ViewMode::Editor;
             self.grid_overlay_logical_size = None;
+            self.grid_anim_phase = GridAnimPhase::Idle;
+            self.grid_hovered_idx = None;
+            self.grid_keyboard_nav = false;
+            self.grid_scroll_y = 0.0;
+            self.clear_grid_backdrop_image(window);
             self.search_open = false;
             self.search_input.update(cx, |i, cx| i.set_text("", cx));
             let editor_size = self.editor_logical_size();
@@ -607,6 +851,7 @@ impl RapidNotesApp {
             self.last_applied_size = Some((editor_size, size_px));
             self.last_observed_pos_px = Some(restore_px);
             self.backdrop.invalidate();
+            self.ensure_dwm_synced();
         }
 
         self.startup_hide_after_warmup = false;
@@ -625,6 +870,16 @@ impl RapidNotesApp {
 
     fn show_and_focus_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let was_hidden = self.window_hidden;
+        if self.view_mode == ViewMode::Grid {
+            self.view_mode = ViewMode::Editor;
+            self.grid_overlay_logical_size = None;
+            self.grid_anim_phase = GridAnimPhase::Idle;
+            self.grid_hovered_idx = None;
+            self.grid_keyboard_nav = false;
+            self.grid_scroll_y = 0.0;
+            self.clear_grid_backdrop_image(window);
+            self.backdrop.invalidate();
+        }
         self.startup_hide_after_warmup = false;
         self.window_hidden = false;
         self.shown_at = Instant::now();
@@ -692,26 +947,60 @@ impl RapidNotesApp {
 
     fn enter_grid_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.view_mode == ViewMode::Grid {
+            if matches!(self.grid_anim_phase, GridAnimPhase::Closing { .. }) {
+                self.grid_anim_phase = GridAnimPhase::Idle;
+                cx.notify();
+            }
             return;
         }
         self.notes.save_all_dirty();
         self.saved_editor_pos_px = get_window_pos_px(self.hwnd).or(self.last_observed_pos_px);
         let work_rect = get_monitor_work_area_for_hwnd(self.hwnd, self.saved_editor_pos_px);
         let ppp = window.scale_factor().max(1.0);
-        let min_w_px = (680.0 * ppp).round() as i32;
-        let min_h_px = (440.0 * ppp).round() as i32;
-        let margin_px = (24.0 * ppp).round() as i32;
 
-        let (overlay_pos_px, overlay_size_px) =
-            compute_overlay_rect_in_work_area(work_rect, 0.72, 0.70, [min_w_px, min_h_px], margin_px);
-        let overlay_logical = [
-            (overlay_size_px[0] as f32 / ppp).round(),
-            (overlay_size_px[1] as f32 / ppp).round(),
+        set_window_cloaked(self.hwnd, true);
+        flush_dwm();
+        self.clear_grid_backdrop_image(window);
+        self.grid_backdrop_image = capture_blurred_work_area_image(work_rect, cx.svg_renderer());
+
+        let overlay_pos_px = [work_rect[0], work_rect[1]];
+        let overlay_size_px = [
+            (work_rect[2] - work_rect[0]).max(1),
+            (work_rect[3] - work_rect[1]).max(1),
         ];
+        let overlay_logical = [
+            (overlay_size_px[0] as f32 / ppp).round().max(320.0),
+            (overlay_size_px[1] as f32 / ppp).round().max(240.0),
+        ];
+
+        let editor_size = self.editor_logical_size();
+        let layout = GridLayout::compute(
+            overlay_logical[0],
+            overlay_logical[1],
+            editor_size,
+            self.notes.notes.len() + 1,
+        );
+
+        let ed_size_px = [
+            (editor_size[0] * ppp).round() as i32,
+            (editor_size[1] * ppp).round() as i32,
+        ];
+        let editor_pos_px = self
+            .saved_editor_pos_px
+            .unwrap_or_else(|| resolve_window_pos_in_work_area(None, ed_size_px, work_rect));
+        let origin_x = ((editor_pos_px[0] - work_rect[0]) as f32 / ppp)
+            .clamp(0.0, (overlay_logical[0] - layout.card_w).max(0.0));
+        let origin_y = ((editor_pos_px[1] - work_rect[1]) as f32 / ppp)
+            .clamp(0.0, (overlay_logical[1] - layout.card_h).max(0.0));
 
         self.view_mode = ViewMode::Grid;
         self.grid_overlay_logical_size = Some(overlay_logical);
+        self.grid_origin_logical = [origin_x, origin_y];
         self.grid_selected_idx = self.notes.active_idx;
+        self.grid_hovered_idx = None;
+        self.grid_keyboard_nav = false;
+        self.grid_scroll_y = layout.initial_scroll_y_for(self.notes.active_idx, overlay_logical[1]);
+        self.grid_anim_phase = GridAnimPhase::PendingOpen;
         self.search_open = false;
         self.search_input.update(cx, |i, cx| i.set_text("", cx));
         self.pos_dirty_since = None;
@@ -722,11 +1011,42 @@ impl RapidNotesApp {
             overlay_pos_px,
             overlay_size_px,
         );
+        self.wake_state.wake();
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
-    fn exit_grid_mode(&mut self, focus_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_exit_grid_mode(
+        &mut self,
+        focus_editor: bool,
+        anchor_card_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view_mode != ViewMode::Grid
+            || matches!(self.grid_anim_phase, GridAnimPhase::Closing { .. })
+        {
+            return;
+        }
+        if self.uncloak_frames_remaining > 0 {
+            self.finish_exit_grid_mode(focus_editor, window, cx);
+            return;
+        }
+        self.grid_anim_phase = GridAnimPhase::Closing {
+            started_at: Instant::now(),
+            focus_editor,
+            anchor_card_idx,
+        };
+        self.wake_state.wake();
+        cx.notify();
+    }
+
+    fn finish_exit_grid_mode(
+        &mut self,
+        focus_editor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.view_mode != ViewMode::Grid {
             return;
         }
@@ -744,6 +1064,11 @@ impl RapidNotesApp {
 
         self.view_mode = ViewMode::Editor;
         self.grid_overlay_logical_size = None;
+        self.grid_anim_phase = GridAnimPhase::Idle;
+        self.grid_hovered_idx = None;
+        self.grid_keyboard_nav = false;
+        self.grid_scroll_y = 0.0;
+        self.clear_grid_backdrop_image(window);
         self.search_open = false;
         self.search_input.update(cx, |i, cx| i.set_text("", cx));
         self.last_observed_pos_px = Some(restored_px);
@@ -768,7 +1093,7 @@ impl RapidNotesApp {
 
     fn center_window_on_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.view_mode == ViewMode::Grid {
-            self.exit_grid_mode(false, window, cx);
+            self.finish_exit_grid_mode(false, window, cx);
         }
         let size_l = self.editor_logical_size();
         let ppp = window.scale_factor().max(1.0);
@@ -978,6 +1303,7 @@ impl RapidNotesApp {
                 self.config.notes_dir = (!trimmed.is_empty()).then(|| trimmed.to_string());
                 let new_dir = self.config.effective_notes_dir();
                 self.notes.reload_dir(new_dir, &self.config.note_order);
+                self.notes_version = self.notes_version.wrapping_add(1);
                 let new_content = self
                     .notes
                     .active_note()
@@ -1088,26 +1414,34 @@ impl RapidNotesApp {
 
     fn create_and_focus_new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.notes.create_note();
+        self.notes_version = self.notes_version.wrapping_add(1);
         self.sync_config_note_metadata();
         let _ = self.config.save();
-        if self.view_mode == ViewMode::Grid {
-            self.exit_grid_mode(true, window, cx);
-        }
         self.grid_selected_idx = self.notes.active_idx;
         let text = self
             .notes
             .active_note()
             .map(|n| n.content.clone())
             .unwrap_or_default();
-        self.editor.update(cx, |ed, cx| {
-            ed.set_content(text, true, cx);
-            ed.focus(window, cx);
-        });
-        self.slide_dir = 1.0;
-        self.slide_started_at = Some(Instant::now());
-        self.nav_flash_until = Some(Instant::now() + Duration::from_millis(1400));
-        self.show_toast("New note created");
-        cx.notify();
+
+        if self.view_mode == ViewMode::Grid {
+            self.editor.update(cx, |ed, cx| {
+                ed.set_content(text, true, cx);
+            });
+            self.slide_started_at = None;
+            self.show_toast("New note created");
+            self.begin_exit_grid_mode(true, self.notes.active_idx, window, cx);
+        } else {
+            self.editor.update(cx, |ed, cx| {
+                ed.set_content(text, true, cx);
+                ed.focus(window, cx);
+            });
+            self.slide_dir = 1.0;
+            self.slide_started_at = Some(Instant::now());
+            self.nav_flash_until = Some(Instant::now() + Duration::from_millis(1400));
+            self.show_toast("New note created");
+            cx.notify();
+        }
     }
 
     fn switch_to_note(
@@ -1118,6 +1452,7 @@ impl RapidNotesApp {
         cx: &mut Context<Self>,
     ) {
         if self.notes.switch_to(idx, self.config.auto_delete_empty) {
+            self.notes_version = self.notes_version.wrapping_add(1);
             self.sync_config_note_metadata();
             let _ = self.config.save();
             self.grid_selected_idx = self.notes.active_idx;
@@ -1133,9 +1468,13 @@ impl RapidNotesApp {
                     ed.focus(window, cx);
                 }
             });
-            self.slide_dir = dir_hint;
-            self.slide_started_at = Some(Instant::now());
-            self.nav_flash_until = Some(Instant::now() + Duration::from_millis(1400));
+            if is_ed {
+                self.slide_dir = dir_hint;
+                self.slide_started_at = Some(Instant::now());
+                self.nav_flash_until = Some(Instant::now() + Duration::from_millis(1400));
+            } else {
+                self.slide_started_at = None;
+            }
             cx.notify();
         }
     }
@@ -1148,6 +1487,7 @@ impl RapidNotesApp {
     ) {
         let prev = self.notes.active_idx;
         if let Some(new_idx) = self.notes.step_note(delta, self.config.auto_delete_empty) {
+            self.notes_version = self.notes_version.wrapping_add(1);
             self.sync_config_note_metadata();
             let _ = self.config.save();
             self.grid_selected_idx = new_idx;
@@ -1174,9 +1514,10 @@ impl RapidNotesApp {
 
     fn delete_note_at(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.notes.delete_note(idx) {
+            self.notes_version = self.notes_version.wrapping_add(1);
             self.sync_config_note_metadata();
             let _ = self.config.save();
-            self.grid_selected_idx = self.notes.active_idx;
+            self.grid_selected_idx = self.notes.active_idx.min(self.notes.notes.len());
             let text = self
                 .notes
                 .active_note()
@@ -1393,7 +1734,9 @@ impl RapidNotesApp {
         match action {
             InAppAction::ToggleGridView => match self.view_mode {
                 ViewMode::Editor => self.enter_grid_mode(window, cx),
-                ViewMode::Grid => self.exit_grid_mode(true, window, cx),
+                ViewMode::Grid => {
+                    self.begin_exit_grid_mode(true, self.notes.active_idx, window, cx)
+                }
             },
             InAppAction::PrevNote => {
                 if self.view_mode == ViewMode::Editor {
@@ -1407,12 +1750,13 @@ impl RapidNotesApp {
             }
             InAppAction::NewNote => self.create_and_focus_new_note(window, cx),
             InAppAction::DeleteNote => {
-                let target = if self.view_mode == ViewMode::Grid {
-                    self.grid_selected_idx
+                if self.view_mode == ViewMode::Grid {
+                    if self.grid_selected_idx < self.notes.notes.len() {
+                        self.delete_note_at(self.grid_selected_idx, window, cx);
+                    }
                 } else {
-                    self.notes.active_idx
-                };
-                self.delete_note_at(target, window, cx);
+                    self.delete_note_at(self.notes.active_idx, window, cx);
+                }
             }
             InAppAction::OpenSettings => self.open_settings_window(window, cx),
             InAppAction::HideWindow => {
@@ -1423,7 +1767,7 @@ impl RapidNotesApp {
                         self.editor.update(cx, |ed, cx| ed.focus(window, cx));
                     }
                 } else if self.view_mode == ViewMode::Grid {
-                    self.exit_grid_mode(true, window, cx);
+                    self.begin_exit_grid_mode(true, self.notes.active_idx, window, cx);
                 } else if self.config.always_on_top {
                     self.show_toast("Pinned on top — unpin to hide");
                 } else {
@@ -1441,11 +1785,12 @@ impl RapidNotesApp {
             }
             InAppAction::CopyNote => {
                 let idx = if self.view_mode == ViewMode::Grid {
-                    self.grid_selected_idx
+                    (self.grid_selected_idx < self.notes.notes.len())
+                        .then_some(self.grid_selected_idx)
                 } else {
-                    self.notes.active_idx
+                    Some(self.notes.active_idx)
                 };
-                if let Some(note) = self.notes.notes.get(idx) {
+                if let Some(note) = idx.and_then(|i| self.notes.notes.get(i)) {
                     cx.write_to_clipboard(ClipboardItem::new_string(note.content.clone()));
                     self.show_toast("Copied note to clipboard");
                 }
@@ -1457,14 +1802,15 @@ impl RapidNotesApp {
                 }
             }
             InAppAction::SearchNotes => {
+                if self.view_mode != ViewMode::Editor {
+                    return;
+                }
                 self.search_open = !self.search_open;
                 if self.search_open {
                     self.search_input.update(cx, |inp, cx| inp.focus(window, cx));
                 } else {
                     self.search_input.update(cx, |i, cx| i.set_text("", cx));
-                    if self.view_mode == ViewMode::Editor {
-                        self.editor.update(cx, |ed, cx| ed.focus(window, cx));
-                    }
+                    self.editor.update(cx, |ed, cx| ed.focus(window, cx));
                 }
             }
             InAppAction::FormatBold | InAppAction::FormatItalic | InAppAction::FormatCode => {
@@ -1505,53 +1851,53 @@ impl RapidNotesApp {
             return;
         }
 
-        if self.view_mode == ViewMode::Grid && !self.search_input.focus_handle(cx).is_focused(window) {
-            let query = self.search_input.read(cx).text().trim().to_ascii_lowercase();
-            let filtered: Vec<usize> = self
-                .notes
-                .notes
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| query.is_empty() || n.content.to_ascii_lowercase().contains(&query))
-                .map(|(i, _)| i)
-                .collect();
-            if filtered.is_empty() {
+        if self.view_mode == ViewMode::Grid {
+            if matches!(self.grid_anim_phase, GridAnimPhase::Closing { .. }) {
                 return;
             }
-            let win_w = f32::from(window.viewport_size().width);
-            let avail_w = (win_w - 46.0).max(240.0);
-            let cols = ((avail_w + 14.0) / 270.0).floor().clamp(2.0, 4.0) as usize;
-            let pos = filtered
-                .iter()
-                .position(|&i| i == self.grid_selected_idx)
-                .unwrap_or(0);
+            let total_cards = self.notes.notes.len() + 1;
+            let win_size = window.viewport_size();
+            let win_w = f32::from(win_size.width);
+            let win_h = f32::from(win_size.height);
+            let layout =
+                GridLayout::compute(win_w, win_h, self.editor_logical_size(), total_cards);
+            let cur = self.grid_selected_idx.min(total_cards - 1);
             let ks = &event.keystroke;
             if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.shift {
+                let mut select_and_reveal = |next: usize| {
+                    self.grid_selected_idx = next;
+                    self.grid_keyboard_nav = true;
+                    self.grid_scroll_y =
+                        layout.scroll_y_to_reveal(next, self.grid_scroll_y, win_h);
+                    cx.notify();
+                    cx.stop_propagation();
+                };
                 match ks.key.as_str() {
-                    "left" => {
-                        self.grid_selected_idx = filtered[pos.saturating_sub(1)];
+                    "left" => select_and_reveal(cur.saturating_sub(1)),
+                    "right" => select_and_reveal((cur + 1).min(total_cards - 1)),
+                    "up" => select_and_reveal(cur.saturating_sub(layout.cols)),
+                    "down" => select_and_reveal((cur + layout.cols).min(total_cards - 1)),
+                    "home" => select_and_reveal(0),
+                    "end" => select_and_reveal(total_cards - 1),
+                    "pageup" => {
+                        self.grid_scroll_y =
+                            (self.grid_scroll_y - win_h * 0.8).clamp(0.0, layout.max_scroll_y);
                         cx.notify();
                         cx.stop_propagation();
                     }
-                    "right" => {
-                        self.grid_selected_idx = filtered[(pos + 1).min(filtered.len() - 1)];
-                        cx.notify();
-                        cx.stop_propagation();
-                    }
-                    "up" => {
-                        self.grid_selected_idx = filtered[pos.saturating_sub(cols)];
-                        cx.notify();
-                        cx.stop_propagation();
-                    }
-                    "down" => {
-                        self.grid_selected_idx = filtered[(pos + cols).min(filtered.len() - 1)];
+                    "pagedown" => {
+                        self.grid_scroll_y =
+                            (self.grid_scroll_y + win_h * 0.8).clamp(0.0, layout.max_scroll_y);
                         cx.notify();
                         cx.stop_propagation();
                     }
                     "enter" => {
-                        let chosen = self.grid_selected_idx;
-                        self.switch_to_note(chosen, 0.0, window, cx);
-                        self.exit_grid_mode(true, window, cx);
+                        if cur >= self.notes.notes.len() {
+                            self.create_and_focus_new_note(window, cx);
+                        } else {
+                            self.switch_to_note(cur, 0.0, window, cx);
+                            self.begin_exit_grid_mode(true, self.notes.active_idx, window, cx);
+                        }
                         cx.stop_propagation();
                     }
                     _ => {}
@@ -1566,9 +1912,30 @@ impl RapidNotesApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.window_hidden || self.view_mode != ViewMode::Editor || self.recording_target.is_some()
-        {
+        if self.window_hidden || self.recording_target.is_some() {
             self.scroll_note_switcher.reset();
+            return;
+        }
+        if self.view_mode == ViewMode::Grid {
+            let win_size = window.viewport_size();
+            let layout = GridLayout::compute(
+                f32::from(win_size.width),
+                f32::from(win_size.height),
+                self.editor_logical_size(),
+                self.notes.notes.len() + 1,
+            );
+            let dy = match event.delta {
+                ScrollDelta::Lines(p) => -p.y * 64.0,
+                ScrollDelta::Pixels(p) => -f32::from(p.y),
+            };
+            if layout.max_scroll_y > 0.0 && dy.abs() > 0.001 {
+                let next = (self.grid_scroll_y + dy).clamp(0.0, layout.max_scroll_y);
+                if (next - self.grid_scroll_y).abs() > 0.01 {
+                    self.grid_scroll_y = next;
+                    cx.notify();
+                }
+            }
+            cx.stop_propagation();
             return;
         }
         let (delta, is_lines) = match event.delta {
@@ -1604,6 +1971,7 @@ impl Render for RapidNotesApp {
 
         let win_size = window.viewport_size();
         let win_w = f32::from(win_size.width);
+        let win_h = f32::from(win_size.height);
 
         let toast_el = if let Some((ref msg, created_at)) = self.toast {
             let age = created_at.elapsed().as_secs_f32();
@@ -1636,17 +2004,21 @@ impl Render for RapidNotesApp {
             None
         };
 
-        if self.slide_started_at.is_some() || self.toast.is_some() {
+        if self.slide_started_at.is_some() || self.toast.is_some() || self.is_grid_animating() {
             window.request_animation_frame();
         }
 
         let body: AnyElement = match self.view_mode {
             ViewMode::Editor => self.render_editor_view(palette, window, cx),
-            ViewMode::Grid => self.render_grid_view(palette, win_w, window, cx),
+            ViewMode::Grid => self.render_grid_view(&style, palette, win_w, win_h, window, cx),
         };
 
-        glass_surface_container(&style)
-            .relative()
+        let root = match self.view_mode {
+            ViewMode::Editor => glass_surface_container(&style),
+            ViewMode::Grid => div().relative().size_full().flex().flex_col().overflow_hidden(),
+        };
+
+        root.relative()
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
@@ -2067,6 +2439,7 @@ impl RapidNotesApp {
                                         move |_, window, cx| {
                                             entity.update(cx, |app, cx| {
                                                 if app.notes.undo_delete() {
+                                                    app.notes_version = app.notes_version.wrapping_add(1);
                                                     app.sync_config_note_metadata();
                                                     let _ = app.config.save();
                                                     let text = app
@@ -2152,349 +2525,692 @@ impl RapidNotesApp {
             .into_any_element()
     }
 
+    fn ensure_grid_preview_cache(&mut self, palette: &gpui_glass_ui::GlassPalette, max_lines: usize) {
+        let desired_key = GridPreviewCacheKey {
+            notes_version: self.notes_version,
+            font_family: self.config.editor_font.clone(),
+            font_size_bits: self.config.editor_font_size.to_bits(),
+            markdown_highlighting: self.config.markdown_highlighting,
+            is_light: palette.is_light,
+            max_lines,
+        };
+        if self.grid_preview_cache_key.as_ref() == Some(&desired_key) {
+            return;
+        }
+
+        let mut previews = Vec::with_capacity(self.notes.notes.len());
+        for note in &self.notes.notes {
+            let is_empty = note.content.trim().is_empty();
+            let (_, words, chars) = word_and_char_count(&note.content);
+            let lines = if is_empty {
+                Vec::new()
+            } else {
+                let raw_lines = note.preview_lines(max_lines);
+                let joined = raw_lines.join("\n");
+                let styled = build_markdown_lines(
+                    &joined,
+                    &self.config.editor_font,
+                    self.config.editor_font_size,
+                    palette,
+                    self.config.markdown_highlighting,
+                );
+                raw_lines
+                    .into_iter()
+                    .zip(styled)
+                    .map(|(l, s)| (SharedString::from(l), s))
+                    .collect()
+            };
+            previews.push(CachedGridNotePreview {
+                is_empty,
+                words,
+                chars,
+                lines,
+            });
+        }
+        self.grid_preview_cache = previews;
+        self.grid_preview_cache_key = Some(desired_key);
+    }
+
     fn render_grid_view(
         &mut self,
+        style: &GlassStyle,
         p: gpui_glass_ui::GlassPalette,
         win_w: f32,
+        win_h: f32,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let entity = cx.entity().clone();
-        let header_bg = if p.is_light {
-            gpui_glass_ui::rgba_u8(255, 255, 255, 48)
-        } else {
-            gpui_glass_ui::rgba_u8(12, 14, 22, 72)
-        };
-        let settings_open = self.settings_window.is_some();
+        let note_count = self.notes.notes.len();
+        let total_cards = note_count + 1;
+        let layout =
+            GridLayout::compute(win_w, win_h, self.editor_logical_size(), total_cards);
+        self.grid_scroll_y = self.grid_scroll_y.clamp(0.0, layout.max_scroll_y);
 
-        let header = div()
-            .w_full()
-            .h(px(GRID_HEADER_HEIGHT))
-            .px(px(16.0))
-            .bg(header_bg)
-            .border_b_1()
-            .border_color(p.divider)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .id("rn_grid_drag")
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .window_control_area(WindowControlArea::Drag)
+        let max_lines =
+            ((layout.card_h / (self.config.editor_font_size * 1.2)).ceil() as usize).clamp(12, 80);
+        self.ensure_grid_preview_cache(&p, max_lines);
+
+        let (elapsed_secs, anchor_idx, is_closing) = match self.grid_anim_phase {
+            GridAnimPhase::PendingOpen => {
+                (0.0, self.notes.active_idx.min(total_cards - 1), false)
+            }
+            GridAnimPhase::Opening { started_at } => (
+                started_at.elapsed().as_secs_f32(),
+                self.notes.active_idx.min(total_cards - 1),
+                false,
+            ),
+            GridAnimPhase::Idle => (0.0, self.notes.active_idx.min(total_cards - 1), false),
+            GridAnimPhase::Closing {
+                started_at,
+                anchor_card_idx,
+                ..
+            } => (
+                started_at.elapsed().as_secs_f32(),
+                anchor_card_idx.min(total_cards - 1),
+                true,
+            ),
+        };
+
+        let [r, g, b] = style.tint_rgb();
+        let card_opacity = (0.76 + 0.24 * style.opacity).clamp(0.78, 1.0);
+        let note_card_bg = rgba_u8(r, g, b, (card_opacity * 255.0).round() as u8);
+        let new_card_bg = rgba_u8(r, g, b, (card_opacity * 0.84 * 255.0).round() as u8);
+        let backdrop_image = self.grid_backdrop_image.clone();
+        let append_glass_layers =
+            |el: gpui::Stateful<gpui::Div>, is_new_card: bool| -> gpui::Stateful<gpui::Div> {
+                if let Some(ref backdrop_img) = backdrop_image {
+                    let img_for_card = backdrop_img.clone();
+                    let corner_radius = style.corner_radius;
+                    let veil = if p.is_light {
+                        rgba_u8(248, 250, 255, 72)
+                    } else {
+                        rgba_u8(44, 46, 52, 42)
+                    };
+                    let tint = if is_new_card {
+                        style.fill_color_with_alpha(0.88)
+                    } else {
+                        style.fill_color()
+                    };
+                    el.child(
+                        canvas(
+                            move |_, _, _| {},
+                            move |card_bounds, _, window, _| {
+                                let viewport_bounds = Bounds::new(
+                                    point(px(0.0), px(0.0)),
+                                    size(px(win_w), px(win_h)),
+                                );
+                                let _ = window.paint_image(
+                                    card_bounds,
+                                    viewport_bounds,
+                                    px(corner_radius).into(),
+                                    img_for_card.clone(),
+                                    0,
+                                    false,
+                                );
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(corner_radius))
+                            .bg(veil),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(corner_radius))
+                            .bg(tint),
+                    )
+                    .when(style.pattern != GlassBackgroundPattern::None, |el| {
+                        el.child(glass_background_pattern_layer(style))
+                    })
+                } else {
+                    let fallback_bg = if is_new_card {
+                        new_card_bg
+                    } else {
+                        note_card_bg
+                    };
+                    el.bg(fallback_bg)
+                        .when(style.pattern != GlassBackgroundPattern::None, |el| {
+                            el.child(glass_background_pattern_layer(style))
+                        })
+                }
+            };
+        let default_border = if p.is_light {
+            rgba_u8(20, 32, 56, 28)
+        } else {
+            rgba_u8(255, 255, 255, 26)
+        };
+        let card_shadow = vec![BoxShadow {
+            color: if p.is_light {
+                rgba_u8(15, 23, 42, 46)
+            } else {
+                rgba_u8(0, 0, 0, 128)
+            },
+            offset: point(px(0.0), px(10.0)),
+            blur_radius: px(24.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }];
+
+        let mut render_order: Vec<usize> = (0..total_cards).filter(|&i| i != anchor_idx).collect();
+        render_order.push(anchor_idx);
+
+        let mut card_elements: Vec<AnyElement> = Vec::with_capacity(total_cards);
+        for card_idx in render_order {
+            let target_canvas = layout.card_target_pos(card_idx);
+            let target_vp = [target_canvas[0], target_canvas[1] - self.grid_scroll_y];
+            let ([x, y], card_alpha) = compute_grid_card_motion(
+                self.grid_anim_phase,
+                elapsed_secs,
+                card_idx,
+                anchor_idx,
+                self.grid_origin_logical,
+                target_vp,
+            );
+
+            if card_alpha <= 0.005
+                || (matches!(self.grid_anim_phase, GridAnimPhase::Idle)
+                    && (y + layout.card_h < -32.0 || y > win_h + 32.0))
+            {
+                continue;
+            }
+
+            let is_hovered = !is_closing && self.grid_hovered_idx == Some(card_idx);
+            let is_kb_selected = self.grid_keyboard_nav && card_idx == self.grid_selected_idx;
+            let is_active = card_idx == self.notes.active_idx;
+            let border_color = if is_hovered || is_kb_selected {
+                with_alpha(p.accent_fill, 0.85)
+            } else {
+                default_border
+            };
+
+            if card_idx < note_count {
+                let note = &self.notes.notes[card_idx];
+                let Some(cached) = self.grid_preview_cache.get(card_idx) else {
+                    continue;
+                };
+                let rel_time = format_relative_time(note.modified_epoch);
+
+                let preview_el: AnyElement = if cached.is_empty {
+                    div()
+                        .font(editor_font(&self.config.editor_font, false, false))
+                        .text_size(px(self.config.editor_font_size))
+                        .text_color(p.muted_text)
+                        .child("Empty note")
+                        .into_any_element()
+                } else {
+                    let line_els = cached.lines.iter().map(|(line_text, styled)| {
+                        let lh = (styled.font_size * 1.42).round();
+                        if line_text.is_empty() {
+                            div()
+                                .w_full()
+                                .h(px(lh))
+                                .when_some(styled.line_bg, |el, bg| el.bg(bg))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(styled.font_size))
+                                .line_height(px(lh))
+                                .when_some(styled.line_bg, |el, bg| el.bg(bg).rounded(px(4.0)))
+                                .child(
+                                    StyledText::new(line_text.clone())
+                                        .with_runs(styled.runs.clone()),
+                                )
+                                .into_any_element()
+                        }
+                    });
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .children(line_els)
+                        .into_any_element()
+                };
+
+                let card = append_glass_layers(
+                    div()
+                        .id(SharedString::from(format!("flyout_note_{card_idx}")))
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(layout.card_w))
+                        .h(px(layout.card_h))
+                        .rounded(px(style.corner_radius))
+                        .border_1()
+                        .border_color(border_color)
+                        .shadow(card_shadow.clone())
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .opacity(card_alpha)
+                        .flex()
+                        .flex_col(),
+                    false,
+                )
+                    .on_hover({
+                        let entity = entity.clone();
+                        move |hovered, _, cx| {
+                            entity.update(cx, |app, cx| {
+                                let next = if *hovered {
+                                    app.grid_keyboard_nav = false;
+                                    Some(card_idx)
+                                } else if app.grid_hovered_idx == Some(card_idx) {
+                                    None
+                                } else {
+                                    return;
+                                };
+                                if app.grid_hovered_idx != next {
+                                    app.grid_hovered_idx = next;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, window, cx| {
+                            cx.stop_propagation();
+                            entity.update(cx, |app, cx| {
+                                if matches!(app.grid_anim_phase, GridAnimPhase::Closing { .. }) {
+                                    return;
+                                }
+                                app.switch_to_note(card_idx, 0.0, window, cx);
+                                app.begin_exit_grid_mode(true, app.notes.active_idx, window, cx);
+                            });
+                        }
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(TOP_BAR_HEIGHT))
+                            .px(px(14.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font(ui_font(false))
+                                    .text_size(px(11.5))
+                                    .text_color(if is_active {
+                                        p.accent_text
+                                    } else {
+                                        with_alpha(p.muted_text, 0.85)
+                                    })
+                                    .child(format!("#{} · {}", card_idx + 1, rel_time)),
+                            )
+                            .when(is_hovered, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            GlassIconButton::new(
+                                                SharedString::from(format!("g_copy_{card_idx}")),
+                                                GlassIconKind::Copy,
+                                                p,
+                                            )
+                                            .size(28.0)
+                                            .icon_size(14.0)
+                                            .tooltip("Copy Note")
+                                            .on_click({
+                                                let entity = entity.clone();
+                                                move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    entity.update(cx, |app, cx| {
+                                                        if let Some(n) =
+                                                            app.notes.notes.get(card_idx)
+                                                        {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    n.content.clone(),
+                                                                ),
+                                                            );
+                                                            app.show_toast(
+                                                                "Copied note to clipboard",
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }
+                                            }),
+                                        )
+                                        .child(
+                                            GlassIconButton::new(
+                                                SharedString::from(format!("g_del_{card_idx}")),
+                                                GlassIconKind::Trash,
+                                                p,
+                                            )
+                                            .size(28.0)
+                                            .icon_size(14.0)
+                                            .tooltip("Delete Note")
+                                            .on_click({
+                                                let entity = entity.clone();
+                                                move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    entity.update(cx, |app, cx| {
+                                                        app.delete_note_at(card_idx, window, cx);
+                                                    });
+                                                }
+                                            }),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .px(px(16.0))
+                            .py(px(4.0))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(preview_el),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(BOTTOM_BAR_HEIGHT))
+                            .px(px(14.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(if is_hovered {
+                                div()
+                                    .font(ui_font(false))
+                                    .text_size(px(11.0))
+                                    .text_color(p.muted_text)
+                                    .child(format!("{}w · {}c", cached.words, cached.chars))
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            })
+                            .when(is_active, |el| {
+                                el.child(
+                                    div()
+                                        .font(ui_font(true))
+                                        .text_size(px(11.0))
+                                        .text_color(p.accent_text)
+                                        .child("Current"),
+                                )
+                            }),
+                    );
+                card_elements.push(card.into_any_element());
+            } else {
+                let badge_bg = with_alpha(p.accent_fill, if is_hovered { 0.22 } else { 0.14 });
+                let badge_border = with_alpha(p.accent_fill, if is_hovered { 0.65 } else { 0.35 });
+                let new_card = append_glass_layers(
+                    div()
+                        .id("flyout_new_note_card")
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(layout.card_w))
+                        .h(px(layout.card_h))
+                        .rounded(px(style.corner_radius))
+                        .border_1()
+                        .border_color(border_color)
+                        .shadow(card_shadow.clone())
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .opacity(card_alpha)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(14.0)),
+                    true,
+                )
+                    .on_hover({
+                        let entity = entity.clone();
+                        move |hovered, _, cx| {
+                            entity.update(cx, |app, cx| {
+                                let next = if *hovered {
+                                    app.grid_keyboard_nav = false;
+                                    Some(card_idx)
+                                } else if app.grid_hovered_idx == Some(card_idx) {
+                                    None
+                                } else {
+                                    return;
+                                };
+                                if app.grid_hovered_idx != next {
+                                    app.grid_hovered_idx = next;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, window, cx| {
+                            cx.stop_propagation();
+                            entity.update(cx, |app, cx| {
+                                if matches!(app.grid_anim_phase, GridAnimPhase::Closing { .. }) {
+                                    return;
+                                }
+                                app.create_and_focus_new_note(window, cx);
+                            });
+                        }
+                    })
+                    .child(
+                        div()
+                            .size(px(52.0))
+                            .rounded(px(26.0))
+                            .bg(badge_bg)
+                            .border_1()
+                            .border_color(badge_border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(GlassIcon::new(GlassIconKind::Plus, p.accent_text).size(px(22.0))),
+                    )
                     .child(
                         div()
                             .font(ui_font(true))
                             .text_size(px(14.5))
                             .text_color(p.primary_text)
-                            .child("At a Glance"),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(8.0))
-                            .bg(p.control_fill)
-                            .border_1()
-                            .border_color(p.card_stroke)
-                            .font(ui_font(false))
-                            .text_size(px(11.0))
-                            .text_color(p.secondary_text)
-                            .child(format!("{} notes", self.notes.notes.len())),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(div().w(px(190.0)).child(self.search_input.clone()))
-                    .child(
-                        GlassButton::new("grid_new_btn", "+ New Note", p)
-                            .primary()
-                            .on_click({
-                                let entity = entity.clone();
-                                move |_, window, cx| {
-                                    entity.update(cx, |app, cx| {
-                                        app.create_and_focus_new_note(window, cx);
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        GlassIconButton::new("grid_settings_btn", GlassIconKind::Gear, p)
-                            .size(TOP_BAR_BUTTON_SIZE)
-                            .active(settings_open)
-                            .tooltip(format!("Settings ({})", self.config.keybinds.open_settings))
-                            .on_click({
-                                let entity = entity.clone();
-                                move |_, window, cx| {
-                                    entity.update(cx, |app, cx| {
-                                        app.open_settings_window(window, cx);
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        GlassButton::new("grid_back_btn", "Back to Note", p).on_click({
-                            let entity = entity.clone();
-                            move |_, window, cx| {
-                                entity.update(cx, |app, cx| {
-                                    app.exit_grid_mode(true, window, cx);
-                                });
-                            }
-                        }),
-                    ),
-            );
+                            .child("New Note"),
+                    );
+                card_elements.push(new_card.into_any_element());
+            }
+        }
 
-        let query = self.search_input.read(cx).text().trim().to_ascii_lowercase();
-        let filtered_indices: Vec<usize> = self
-            .notes
-            .notes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| query.is_empty() || n.content.to_ascii_lowercase().contains(&query))
-            .map(|(i, _)| i)
-            .collect();
+        let scrollbar_alpha = match self.grid_anim_phase {
+            GridAnimPhase::PendingOpen => 0.0,
+            GridAnimPhase::Opening { started_at } => {
+                (started_at.elapsed().as_secs_f32() / GRID_FLYOUT_OPEN_SECS).clamp(0.0, 1.0)
+            }
+            GridAnimPhase::Idle => 1.0,
+            GridAnimPhase::Closing { started_at, .. } => {
+                let close_span = (GRID_FLYOUT_CLOSE_SECS + GRID_FLYOUT_MAX_STAGGER_SECS).max(0.001);
+                (1.0 - started_at.elapsed().as_secs_f32() / close_span).clamp(0.0, 1.0)
+            }
+        };
 
-        let gap = 14.0_f32;
-        let avail_w = (win_w - 46.0).max(240.0);
-        let cols = ((avail_w + gap) / 270.0).floor().clamp(2.0, 4.0) as usize;
-        let card_w = ((avail_w - gap * ((cols - 1) as f32)) / (cols as f32)).max(190.0);
-        let card_h = 196.0_f32;
-
-        let mut cards: Vec<AnyElement> = Vec::with_capacity(filtered_indices.len() + 1);
-        for note_idx in filtered_indices {
-            let note = &self.notes.notes[note_idx];
-            let preview_lines = note.preview_lines(8);
-            let is_empty = note.content.trim().is_empty();
-            let (_, words, chars) = word_and_char_count(&note.content);
-            let rel_time = format_relative_time(note.modified_epoch);
-            let selected = note_idx == self.grid_selected_idx;
-            let is_active = note_idx == self.notes.active_idx;
-
-            let preview_el: AnyElement = if is_empty {
-                div()
-                    .font(ui_font(false))
-                    .text_size(px(12.0))
-                    .text_color(p.muted_text)
-                    .child("Empty note")
-                    .into_any_element()
+        let scrollbar_el = if layout.max_scroll_y > 0.0 && scrollbar_alpha > 0.01 {
+            let track_pad = 16.0_f32;
+            let track_h = (win_h - track_pad * 2.0).max(40.0);
+            let thumb_h = ((win_h / layout.content_h) * track_h).clamp(36.0, track_h);
+            let ratio = (self.grid_scroll_y / layout.max_scroll_y).clamp(0.0, 1.0);
+            let thumb_top = track_pad + ratio * (track_h - thumb_h);
+            let thumb_color = if p.is_light {
+                rgba_u8(20, 32, 56, 84)
             } else {
-                let preview_text = preview_lines.join("\n");
-                let styled_lines = build_markdown_lines(
-                    &preview_text,
-                    &self.config.editor_font,
-                    12.0,
-                    &p,
-                    self.config.markdown_highlighting,
-                );
-                let mut combined_runs: Vec<TextRun> = Vec::new();
-                for (i, sl) in styled_lines.iter().enumerate() {
-                    combined_runs.extend(sl.runs.clone());
-                    if i + 1 < styled_lines.len() {
-                        combined_runs.push(TextRun {
-                            len: 1,
-                            font: gpui_glass_ui::editor_font(&self.config.editor_font, false, false),
-                            color: p.primary_text,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        });
-                    }
-                }
-                let full_preview: SharedString = preview_text.into();
-                div()
-                    .text_size(px(12.0))
-                    .line_height(px(16.5))
-                    .overflow_hidden()
-                    .child(StyledText::new(full_preview).with_runs(combined_runs))
-                    .into_any_element()
+                rgba_u8(255, 255, 255, 92)
             };
-
-            let card = GlassGridCard::new(
-                SharedString::from(format!("grid_card_{note_idx}")),
-                p,
-                card_w,
-                card_h,
+            Some(
+                div()
+                    .absolute()
+                    .right(px(8.0))
+                    .top(px(thumb_top))
+                    .w(px(6.0))
+                    .h(px(thumb_h))
+                    .rounded(px(3.0))
+                    .bg(with_alpha(thumb_color, scrollbar_alpha)),
             )
-            .selected(selected)
+        } else {
+            None
+        };
+
+        div()
+            .id("grid_backdrop")
+            .relative()
+            .size_full()
+            .overflow_hidden()
             .on_click({
                 let entity = entity.clone();
                 move |_, window, cx| {
                     entity.update(cx, |app, cx| {
-                        app.switch_to_note(note_idx, 0.0, window, cx);
-                        app.exit_grid_mode(true, window, cx);
+                        if !matches!(app.grid_anim_phase, GridAnimPhase::Closing { .. }) {
+                            app.begin_exit_grid_mode(true, app.notes.active_idx, window, cx);
+                        }
                     });
                 }
             })
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pb(px(4.0))
-                    .child(
-                        div()
-                            .font(ui_font(false))
-                            .text_size(px(11.0))
-                            .text_color(if is_active {
-                                p.accent_text
-                            } else {
-                                p.muted_text
-                            })
-                            .child(format!("#{} · {}", note_idx + 1, rel_time)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(3.0))
-                            .child(
-                                GlassIconButton::new(
-                                    SharedString::from(format!("g_copy_{note_idx}")),
-                                    GlassIconKind::Copy,
-                                    p,
-                                )
-                                .size(24.0)
-                                .icon_size(14.0)
-                                .tooltip("Copy Note")
-                                .on_click({
-                                    let entity = entity.clone();
-                                    move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        entity.update(cx, |app, cx| {
-                                            if let Some(n) = app.notes.notes.get(note_idx) {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    n.content.clone(),
-                                                ));
-                                                app.show_toast("Copied note to clipboard");
-                                                cx.notify();
-                                            }
-                                        });
-                                    }
-                                }),
-                            )
-                            .child(
-                                GlassIconButton::new(
-                                    SharedString::from(format!("g_del_{note_idx}")),
-                                    GlassIconKind::Trash,
-                                    p,
-                                )
-                                .size(24.0)
-                                .icon_size(14.0)
-                                .tooltip("Delete Note")
-                                .on_click({
-                                    let entity = entity.clone();
-                                    move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        entity.update(cx, |app, cx| {
-                                            app.delete_note_at(note_idx, window, cx);
-                                        });
-                                    }
-                                }),
-                            ),
-                    ),
-            )
-            .child(div().flex_1().min_h_0().overflow_hidden().child(preview_el))
-            .child(
-                div()
-                    .w_full()
-                    .pt(px(4.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .font(ui_font(false))
-                            .text_size(px(10.5))
-                            .text_color(p.muted_text)
-                            .child(format!("{words}w · {chars}c")),
-                    )
-                    .when(is_active, |el| {
-                        el.child(
-                            div()
-                                .font(ui_font(true))
-                                .text_size(px(10.5))
-                                .text_color(p.accent_text)
-                                .child("Current"),
-                        )
-                    }),
-            );
-            cards.push(card.into_any_element());
-        }
-
-        let new_card = GlassGridCard::new("grid_new_card", p, card_w, card_h)
-            .on_click({
-                let entity = entity.clone();
-                move |_, window, cx| {
-                    entity.update(cx, |app, cx| app.create_and_focus_new_note(window, cx));
-                }
-            })
-            .child(
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(10.0))
-                    .child(GlassIcon::new(GlassIconKind::Plus, p.accent_text).size(px(20.0)))
-                    .child(
-                        div()
-                            .font(ui_font(false))
-                            .text_size(px(13.5))
-                            .text_color(p.secondary_text)
-                            .child("New Note"),
-                    ),
-            );
-        cards.push(new_card.into_any_element());
-
-        let mut rows: Vec<AnyElement> = Vec::new();
-        for chunk in cards.chunks_mut(cols) {
-            let row_children: Vec<AnyElement> = chunk.iter_mut().map(|c| std::mem::replace(c, div().into_any_element())).collect();
-            rows.push(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(gap))
-                    .children(row_children)
-                    .into_any_element(),
-            );
-        }
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(header)
-            .child(
-                div()
-                    .id("grid_scroll_body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(20.0))
-                    .py(px(14.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(gap))
-                    .children(rows),
-            )
+            .children(card_elements)
+            .when_some(scrollbar_el, |el, sb| el.child(sb))
             .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, RapidNotesApp};
+    use super::{
+        compute_grid_card_motion, Duration, GridAnimPhase, GridLayout, RapidNotesApp,
+        GRID_FLYOUT_CLOSE_SECS, GRID_FLYOUT_MAX_STAGGER_SECS, GRID_FLYOUT_OPEN_SECS,
+        GRID_OUTER_PAD,
+    };
+    use std::time::Instant;
+
+    #[test]
+    fn test_grid_layout_preserves_editor_card_size_and_scroll_bounds() {
+        let two = GridLayout::compute(1920.0, 1040.0, [580.0, 440.0], 2);
+        assert_eq!(two.card_w, 580.0);
+        assert_eq!(two.card_h, 440.0);
+        assert_eq!(two.cols, 2);
+        assert_eq!(two.rows, 1);
+        assert_eq!(two.max_scroll_y, 0.0);
+        let p0 = two.card_target_pos(0);
+        let p1 = two.card_target_pos(1);
+        assert!((p0[1] - (1040.0 - 440.0) * 0.5).abs() < 0.01);
+        assert!((p1[0] - (p0[0] + 580.0 + 24.0)).abs() < 0.01);
+
+        let six = GridLayout::compute(1920.0, 1040.0, [580.0, 440.0], 6);
+        assert_eq!(six.cols, 3);
+        assert_eq!(six.rows, 2);
+        assert_eq!(six.max_scroll_y, 0.0);
+
+        let nine = GridLayout::compute(1920.0, 1040.0, [580.0, 440.0], 9);
+        assert_eq!(nine.cols, 3);
+        assert_eq!(nine.rows, 3);
+        assert!(nine.max_scroll_y > 0.0);
+        assert_eq!(nine.start_y, GRID_OUTER_PAD);
+
+        let init_scroll = nine.initial_scroll_y_for(8, 1040.0);
+        assert!(init_scroll > 0.0 && init_scroll <= nine.max_scroll_y);
+
+        let revealed_top = nine.scroll_y_to_reveal(0, init_scroll, 1040.0);
+        assert_eq!(revealed_top, 0.0);
+        let revealed_bottom = nine.scroll_y_to_reveal(8, 0.0, 1040.0);
+        assert!((revealed_bottom - nine.max_scroll_y).abs() < 0.01);
+
+        let clamped = GridLayout::compute(500.0, 380.0, [900.0, 700.0], 2);
+        assert_eq!(clamped.card_w, 500.0 - GRID_OUTER_PAD * 2.0);
+        assert_eq!(clamped.card_h, 380.0 - GRID_OUTER_PAD * 2.0);
+        assert_eq!(clamped.cols, 1);
+    }
+
+    #[test]
+    fn test_grid_flyout_card_motion_open_and_close() {
+        let origin = [670.0, 300.0];
+        let target = [120.0, 60.0];
+
+        let (p_anchor_pending, a_anchor_pending) = compute_grid_card_motion(
+            GridAnimPhase::PendingOpen,
+            0.0,
+            1,
+            1,
+            origin,
+            target,
+        );
+        assert_eq!(p_anchor_pending, origin);
+        assert_eq!(a_anchor_pending, 1.0);
+
+        let (p_other_pending, a_other_pending) = compute_grid_card_motion(
+            GridAnimPhase::PendingOpen,
+            0.0,
+            0,
+            1,
+            origin,
+            target,
+        );
+        assert_eq!(p_other_pending, origin);
+        assert_eq!(a_other_pending, 0.0);
+
+        let open_phase = GridAnimPhase::Opening {
+            started_at: Instant::now(),
+        };
+        let (p_start, a_start) =
+            compute_grid_card_motion(open_phase, 0.0, 0, 1, origin, target);
+        assert_eq!(p_start, origin);
+        assert_eq!(a_start, 0.0);
+
+        let (p_mid, a_mid) =
+            compute_grid_card_motion(open_phase, 0.12, 0, 1, origin, target);
+        assert!(p_mid[0] < origin[0] && p_mid[0] > target[0]);
+        assert!(p_mid[1] < origin[1] && p_mid[1] > target[1]);
+        assert!(a_mid > 0.0 && a_mid <= 1.0);
+
+        let (p_end, a_end) = compute_grid_card_motion(
+            open_phase,
+            GRID_FLYOUT_OPEN_SECS + GRID_FLYOUT_MAX_STAGGER_SECS,
+            0,
+            1,
+            origin,
+            target,
+        );
+        assert_eq!(p_end, target);
+        assert_eq!(a_end, 1.0);
+
+        let close_phase = GridAnimPhase::Closing {
+            started_at: Instant::now(),
+            focus_editor: true,
+            anchor_card_idx: 2,
+        };
+        let close_span = GRID_FLYOUT_CLOSE_SECS + GRID_FLYOUT_MAX_STAGGER_SECS;
+
+        let (p_close_start, a_close_start) =
+            compute_grid_card_motion(close_phase, 0.0, 0, 2, origin, target);
+        assert_eq!(p_close_start, target);
+        assert_eq!(a_close_start, 1.0);
+
+        let (p_close_mid, a_close_mid) =
+            compute_grid_card_motion(close_phase, close_span * 0.5, 0, 2, origin, target);
+        assert!(p_close_mid[0] < origin[0] && p_close_mid[0] > target[0]);
+        assert!(p_close_mid[1] < origin[1] && p_close_mid[1] > target[1]);
+        assert!(a_close_mid > 0.0 && a_close_mid <= 1.0);
+
+        let (p_close_anchor, a_close_anchor) =
+            compute_grid_card_motion(close_phase, close_span, 2, 2, origin, target);
+        assert_eq!(p_close_anchor, origin);
+        assert_eq!(a_close_anchor, 1.0);
+
+        let (p_close_other, a_close_other) =
+            compute_grid_card_motion(close_phase, close_span, 0, 2, origin, target);
+        assert_eq!(p_close_other, origin);
+        assert_eq!(a_close_other, 0.0);
+    }
 
     #[test]
     fn test_should_hide_never_closes_when_initial_focus_not_yet_granted_over_summon_window() {
