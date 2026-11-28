@@ -1,5 +1,9 @@
+use std::ops::Range;
+
 use gpui::{Font, Hsla, StrikethroughStyle, TextRun, UnderlineStyle, px};
 use gpui_glass_ui::{editor_font, GlassPalette};
+
+const INDENT_STEP: &str = "  ";
 
 #[derive(Debug, Clone)]
 pub struct StyledMarkdownLine {
@@ -278,6 +282,12 @@ fn list_prefix_len(trimmed: &str) -> Option<usize> {
     None
 }
 
+/// Returns `true` if `line` (with optional leading whitespace) starts with a list or checklist marker.
+pub fn is_list_or_checklist_line(line: &str) -> bool {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    checklist_prefix_len(trimmed).is_some() || list_prefix_len(trimmed).is_some()
+}
+
 fn append_inline_markdown(
     runs: &mut Vec<TextRun>,
     line: &str,
@@ -449,6 +459,47 @@ fn byte_to_char_idx(s: &str, byte_idx: usize) -> usize {
     s[..byte_idx.min(s.len())].chars().count()
 }
 
+fn clamp_byte_to_char_boundary(s: &str, mut byte_idx: usize) -> usize {
+    byte_idx = byte_idx.min(s.len());
+    while byte_idx > 0 && !s.is_char_boundary(byte_idx) {
+        byte_idx -= 1;
+    }
+    byte_idx
+}
+
+fn line_outdent_bytes(line: &str) -> usize {
+    if line.starts_with('\t') {
+        1
+    } else {
+        line.bytes()
+            .take(INDENT_STEP.len())
+            .take_while(|b| *b == b' ')
+            .count()
+    }
+}
+
+fn line_starts_in_range(content: &str, range: &Range<usize>) -> Vec<usize> {
+    let first_line_start = content[..range.start].rfind('\n').map_or(0, |p| p + 1);
+    let mut starts = vec![first_line_start];
+    if range.end > range.start {
+        // Ignore a trailing newline so full-line selections don't include the following empty/unrelated line.
+        let effective_end = if content.as_bytes()[range.end - 1] == b'\n' {
+            range.end - 1
+        } else {
+            range.end
+        };
+        let mut search_from = first_line_start;
+        while let Some(rel) = content[search_from..effective_end].find('\n') {
+            let next_start = search_from + rel + 1;
+            if next_start <= effective_end {
+                starts.push(next_start);
+            }
+            search_from = next_start;
+        }
+    }
+    starts
+}
+
 /// Smart Enter continuation for lists and checklists.
 /// Returns `Some(new_cursor_char_idx)` if handled (caller should NOT insert plain Enter again).
 pub fn handle_smart_enter(content: &mut String, cursor_char_idx: usize) -> Option<usize> {
@@ -465,15 +516,12 @@ pub fn handle_smart_enter(content: &mut String, cursor_char_idx: usize) -> Optio
         .collect();
     let trimmed = &before_cursor[leading_spaces.len()..];
 
-    let (prefix_len, next_prefix) = if trimmed.starts_with("- [ ] ")
-        || trimmed.starts_with("- [x] ")
-        || trimmed.starts_with("- [X] ")
-    {
-        (6usize, format!("{leading_spaces}- [ ] "))
-    } else if trimmed.starts_with("- ") {
-        (2usize, format!("{leading_spaces}- "))
-    } else if trimmed.starts_with("* ") {
-        (2usize, format!("{leading_spaces}* "))
+    let (prefix_len, next_prefix) = if let Some((6, _)) = checklist_prefix_len(trimmed) {
+        let bullet = &trimmed[..1];
+        (6usize, format!("{leading_spaces}{bullet} [ ] "))
+    } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+        let bullet = &trimmed[..1];
+        (2usize, format!("{leading_spaces}{bullet} "))
     } else {
         let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
         if digits > 0 && trimmed[digits..].starts_with(". ") {
@@ -486,6 +534,25 @@ pub fn handle_smart_enter(content: &mut String, cursor_char_idx: usize) -> Optio
 
     if trimmed.len() == prefix_len && after_on_line.trim().is_empty() {
         let line_end = line_start + before_cursor.len() + after_on_line.len();
+        let outdent_bytes = if leading_spaces.ends_with('\t') {
+            1
+        } else {
+            leading_spaces
+                .bytes()
+                .rev()
+                .take_while(|b| *b == b' ')
+                .take(INDENT_STEP.len())
+                .count()
+        };
+        if outdent_bytes > 0 {
+            if !after_on_line.is_empty() {
+                content.replace_range(cursor_byte..line_end, "");
+            }
+            let indent_end = line_start + leading_spaces.len();
+            content.replace_range(indent_end - outdent_bytes..indent_end, "");
+            return Some(byte_to_char_idx(content, cursor_byte - outdent_bytes));
+        }
+
         content.replace_range(line_start..line_end, "");
         return Some(byte_to_char_idx(content, line_start));
     }
@@ -494,6 +561,90 @@ pub fn handle_smart_enter(content: &mut String, cursor_char_idx: usize) -> Optio
     content.insert_str(cursor_byte, &insertion);
     let new_byte = cursor_byte + insertion.len();
     Some(byte_to_char_idx(content, new_byte))
+}
+
+/// Converts a second space typed immediately after a list or checklist prefix
+/// into a 2-space leading sublist indent. Returns the updated byte cursor offset.
+pub fn handle_double_space_sublist(content: &mut String, cursor_byte: usize) -> Option<usize> {
+    let cursor_byte = clamp_byte_to_char_boundary(content, cursor_byte);
+    let line_start = content[..cursor_byte].rfind('\n').map_or(0, |p| p + 1);
+    let before_cursor = &content[line_start..cursor_byte];
+
+    let leading_len = before_cursor
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    let trimmed = &before_cursor[leading_len..];
+
+    let prefix_len = match checklist_prefix_len(trimmed) {
+        Some((6, _)) => 6,
+        _ => list_prefix_len(trimmed)?,
+    };
+
+    if trimmed.len() == prefix_len + 1 && trimmed.as_bytes()[prefix_len] == b' ' {
+        content.replace_range(cursor_byte - 1..cursor_byte, "");
+        content.insert_str(line_start, INDENT_STEP);
+        return Some(cursor_byte - 1 + INDENT_STEP.len());
+    }
+
+    None
+}
+
+/// Indents all lines touched by `range` by 2 spaces and returns the adjusted byte selection range.
+pub fn indent_lines(content: &mut String, range: Range<usize>) -> Range<usize> {
+    let start = clamp_byte_to_char_boundary(content, range.start);
+    let end = clamp_byte_to_char_boundary(content, range.end).max(start);
+    let orig_range = start..end;
+    let starts = line_starts_in_range(content, &orig_range);
+
+    for &line_start in starts.iter().rev() {
+        content.insert_str(line_start, INDENT_STEP);
+    }
+
+    let step = INDENT_STEP.len();
+    if orig_range.is_empty() {
+        let new_pos = start + step;
+        new_pos..new_pos
+    } else {
+        let new_start = if start > starts[0] { start + step } else { start };
+        let new_end = end + starts.len() * step;
+        new_start..new_end
+    }
+}
+
+/// Outdents all lines touched by `range` by 1 tab or up to 2 spaces, returning the adjusted range.
+pub fn outdent_lines(content: &mut String, range: Range<usize>) -> Range<usize> {
+    let start = clamp_byte_to_char_boundary(content, range.start);
+    let end = clamp_byte_to_char_boundary(content, range.end).max(start);
+    let orig_range = start..end;
+    let starts = line_starts_in_range(content, &orig_range);
+
+    let removals: Vec<(usize, usize)> = starts
+        .iter()
+        .map(|&line_start| (line_start, line_outdent_bytes(&content[line_start..])))
+        .collect();
+
+    let removed_before = |pos: usize| -> usize {
+        removals
+            .iter()
+            .map(|&(line_start, rem)| rem.min(pos.saturating_sub(line_start)))
+            .sum()
+    };
+
+    let new_start = start - removed_before(start);
+    let new_end = if orig_range.is_empty() {
+        new_start
+    } else {
+        (end - removed_before(end)).max(new_start)
+    };
+
+    for &(line_start, rem) in removals.iter().rev() {
+        if rem > 0 {
+            content.replace_range(line_start..line_start + rem, "");
+        }
+    }
+
+    new_start..new_end
 }
 
 /// Toggles `- [ ] ` <-> `- [x] ` (including `* ` bullets and bare end-of-line checkboxes)
@@ -708,5 +859,107 @@ mod tests {
         assert_eq!(&doc[boxes[2].state_byte..boxes[2].state_byte + 1], "X");
 
         assert_eq!(boxes[3].line_idx, 8);
+    }
+
+    #[test]
+    fn test_is_list_or_checklist_line() {
+        assert!(is_list_or_checklist_line("- item"));
+        assert!(is_list_or_checklist_line("  * nested"));
+        assert!(is_list_or_checklist_line("12. numbered"));
+        assert!(is_list_or_checklist_line("- [ ] todo"));
+        assert!(is_list_or_checklist_line("  * [x] done"));
+        assert!(!is_list_or_checklist_line("plain text"));
+        assert!(!is_list_or_checklist_line("-no-space"));
+    }
+
+    #[test]
+    fn test_nested_smart_enter_continues_and_outdents() {
+        let mut s = "  * [x] task".to_string();
+        let len = s.chars().count();
+        let next = handle_smart_enter(&mut s, len).unwrap();
+        assert_eq!(s, "  * [x] task\n  * [ ] ");
+        assert_eq!(next, s.chars().count());
+
+        // Enter on empty nested item steps back one level instead of clearing completely.
+        let mut nested = "    - [ ] ".to_string();
+        let len1 = nested.chars().count();
+        let c1 = handle_smart_enter(&mut nested, len1).unwrap();
+        assert_eq!(nested, "  - [ ] ");
+        assert_eq!(c1, nested.chars().count());
+
+        let len2 = nested.chars().count();
+        let c2 = handle_smart_enter(&mut nested, len2).unwrap();
+        assert_eq!(nested, "- [ ] ");
+        assert_eq!(c2, nested.chars().count());
+
+        // Enter on top-level empty item exits the list.
+        let len3 = nested.chars().count();
+        let c3 = handle_smart_enter(&mut nested, len3).unwrap();
+        assert_eq!(nested, "");
+        assert_eq!(c3, 0);
+    }
+
+    #[test]
+    fn test_handle_double_space_sublist() {
+        let mut bullet = "-  ".to_string();
+        assert_eq!(handle_double_space_sublist(&mut bullet, 3), Some(4));
+        assert_eq!(bullet, "  - ");
+
+        let mut star = "  *  existing".to_string();
+        assert_eq!(handle_double_space_sublist(&mut star, 5), Some(6));
+        assert_eq!(star, "    * existing");
+
+        let mut numbered = "1.  ".to_string();
+        assert_eq!(handle_double_space_sublist(&mut numbered, 4), Some(5));
+        assert_eq!(numbered, "  1. ");
+
+        let mut checklist = "- [ ]  ".to_string();
+        assert_eq!(handle_double_space_sublist(&mut checklist, 7), Some(8));
+        assert_eq!(checklist, "  - [ ] ");
+
+        let mut star_check = "* [x]  task".to_string();
+        assert_eq!(handle_double_space_sublist(&mut star_check, 7), Some(8));
+        assert_eq!(star_check, "  * [x] task");
+
+        // Typing the first space after `- [ ]` should NOT indent.
+        let mut first_space_check = "- [ ] ".to_string();
+        assert_eq!(handle_double_space_sublist(&mut first_space_check, 6), None);
+
+        // Typing double space inside normal text should NOT indent.
+        let mut plain = "hello  ".to_string();
+        assert_eq!(handle_double_space_sublist(&mut plain, 7), None);
+
+        let mut inside_item = "- hello  ".to_string();
+        assert_eq!(handle_double_space_sublist(&mut inside_item, 9), None);
+    }
+
+    #[test]
+    fn test_indent_and_outdent_lines() {
+        let mut single = "- item".to_string();
+        let r = indent_lines(&mut single, 6..6);
+        assert_eq!(single, "  - item");
+        assert_eq!(r, 8..8);
+
+        let mut multi = "- a\n- [ ] b\nc".to_string();
+        let multi_len = multi.len();
+        let r = indent_lines(&mut multi, 0..multi_len);
+        assert_eq!(multi, "  - a\n  - [ ] b\n  c");
+        assert_eq!(r, 0..multi.len());
+
+        let r2 = outdent_lines(&mut multi, r);
+        assert_eq!(multi, "- a\n- [ ] b\nc");
+        assert_eq!(r2, 0..multi.len());
+
+        // Single space + tab mixed outdent and cursor clamping.
+        let mut mixed = " a\n\tb\nc".to_string();
+        let r3 = outdent_lines(&mut mixed, 1..4);
+        assert_eq!(mixed, "a\nb\nc");
+        assert_eq!(r3, 0..2);
+
+        // Trailing newline selection shouldn't indent the next line.
+        let mut trailing_nl = "a\nb\n".to_string();
+        let r4 = indent_lines(&mut trailing_nl, 0..2);
+        assert_eq!(trailing_nl, "  a\nb\n");
+        assert_eq!(r4, 0..4);
     }
 }

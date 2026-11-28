@@ -1,6 +1,7 @@
 use crate::config::ScrollModifier;
 use crate::markdown::{
-    build_markdown_lines, find_checklist_boxes, handle_smart_enter, toggle_checklist_at_cursor,
+    build_markdown_lines, find_checklist_boxes, handle_double_space_sublist, handle_smart_enter,
+    indent_lines, is_list_or_checklist_line, outdent_lines, toggle_checklist_at_cursor,
     toggle_checklist_box_at_byte, wrap_selection, ChecklistBoxSpan,
 };
 use crate::math::{evaluate_note_math, LineMathResult};
@@ -49,6 +50,282 @@ struct EditorLayoutCache {
     placeholder: Option<WrappedLine>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionMode {
+    Char,
+    Word,
+    Line,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Word,
+    Whitespace,
+    Newline,
+    Punct,
+}
+
+fn is_core_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+fn char_class(ch: char) -> CharClass {
+    if ch == '\n' || ch == '\r' {
+        CharClass::Newline
+    } else if is_core_word_char(ch) {
+        CharClass::Word
+    } else if ch.is_whitespace() {
+        CharClass::Whitespace
+    } else {
+        CharClass::Punct
+    }
+}
+
+fn clamp_byte_to_char_boundary(content: &str, offset: usize) -> usize {
+    let mut idx = offset.min(content.len());
+    while idx > 0 && !content.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn click_selection_mode(click_count: usize) -> SelectionMode {
+    match click_count {
+        0 | 1 => SelectionMode::Char,
+        c => match (c - 1) % 3 {
+            1 => SelectionMode::Word,
+            2 => SelectionMode::Line,
+            _ => SelectionMode::Char,
+        },
+    }
+}
+
+fn attached_prefix_target(content: &str, prefix_idx: usize) -> Option<usize> {
+    let prefix = content[prefix_idx..].chars().next()?;
+    let next_idx = prefix_idx + prefix.len_utf8();
+    let before = content[..prefix_idx].chars().next_back();
+    if before == Some(prefix) || before.is_some_and(is_core_word_char) {
+        return None;
+    }
+    let next = content[next_idx..].chars().next()?;
+    match prefix {
+        '#' | '@' if is_core_word_char(next) => Some(next_idx),
+        '€' | '£' | '¥' if next.is_ascii_digit() => Some(next_idx),
+        _ => None,
+    }
+}
+
+fn attached_percent_anchor(content: &str, pct_idx: usize) -> Option<usize> {
+    if !content[pct_idx..].starts_with('%') {
+        return None;
+    }
+    if !content[..pct_idx]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let after = content[pct_idx + 1..].chars().next();
+    if after == Some('%') || after.is_some_and(is_core_word_char) {
+        return None;
+    }
+    Some(pct_idx - 1)
+}
+
+fn is_decimal_dot_at(content: &str, dot_idx: usize) -> bool {
+    content[dot_idx..].starts_with('.')
+        && content[..dot_idx]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_digit())
+        && content[dot_idx + 1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+}
+
+fn expand_word_token(content: &str, anchor_idx: usize) -> Range<usize> {
+    let mut start = anchor_idx;
+    while let Some(prev_ch) = content[..start].chars().next_back() {
+        let ch_start = start - prev_ch.len_utf8();
+        if is_core_word_char(prev_ch) || (prev_ch == '.' && is_decimal_dot_at(content, ch_start)) {
+            start = ch_start;
+        } else {
+            break;
+        }
+    }
+
+    let mut end = anchor_idx;
+    while let Some(next_ch) = content[end..].chars().next() {
+        if is_core_word_char(next_ch) || (next_ch == '.' && is_decimal_dot_at(content, end)) {
+            end += next_ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    if let Some(prev) = content[..start].chars().next_back() {
+        let prefix_idx = start - prev.len_utf8();
+        if attached_prefix_target(content, prefix_idx).is_some() {
+            start = prefix_idx;
+        }
+    }
+
+    if attached_percent_anchor(content, end).is_some() {
+        end += 1;
+    }
+
+    start..end
+}
+
+fn word_range_at(content: &str, offset: usize) -> Range<usize> {
+    if content.is_empty() {
+        return 0..0;
+    }
+    let idx = clamp_byte_to_char_boundary(content, offset);
+    let prev_ch = content[..idx].chars().next_back();
+    let next_ch = content[idx..].chars().next();
+
+    if next_ch.is_some_and(is_core_word_char) {
+        return expand_word_token(content, idx);
+    }
+    if let Some(target) = attached_prefix_target(content, idx) {
+        return expand_word_token(content, target);
+    }
+    if is_decimal_dot_at(content, idx) {
+        return expand_word_token(content, idx + 1);
+    }
+    if let Some(anchor) = attached_percent_anchor(content, idx) {
+        return expand_word_token(content, anchor);
+    }
+    if let Some(prev) = prev_ch {
+        if is_core_word_char(prev) {
+            return expand_word_token(content, idx - prev.len_utf8());
+        }
+        if prev == '%' {
+            if let Some(anchor) = attached_percent_anchor(content, idx - 1) {
+                return expand_word_token(content, anchor);
+            }
+        }
+    }
+
+    // Non-word fallback: select contiguous horizontal whitespace or punctuation without crossing newlines.
+    let (anchor_idx, target_class) = if let Some(ch) = next_ch.filter(|&ch| char_class(ch) != CharClass::Newline) {
+        (idx, char_class(ch))
+    } else if let Some(ch) = prev_ch.filter(|&ch| char_class(ch) != CharClass::Newline) {
+        (idx - ch.len_utf8(), char_class(ch))
+    } else {
+        return idx..idx;
+    };
+
+    let mut start = anchor_idx;
+    for (rel_idx, ch) in content[..anchor_idx].char_indices().rev() {
+        if char_class(ch) != target_class {
+            break;
+        }
+        start = rel_idx;
+    }
+
+    let mut end = anchor_idx;
+    for (rel_idx, ch) in content[anchor_idx..].char_indices() {
+        if char_class(ch) != target_class {
+            break;
+        }
+        end = anchor_idx + rel_idx + ch.len_utf8();
+    }
+
+    start..end
+}
+
+fn line_range_at(content: &str, offset: usize) -> Range<usize> {
+    let clamped = clamp_byte_to_char_boundary(content, offset);
+    let start = content[..clamped].rfind('\n').map_or(0, |p| p + 1);
+    let end = content[clamped..]
+        .find('\n')
+        .map_or(content.len(), |p| clamped + p);
+    start..end
+}
+
+fn extend_selection_for_mode(
+    content: &str,
+    anchor: &Range<usize>,
+    offset: usize,
+    mode: SelectionMode,
+) -> (Range<usize>, bool) {
+    let target = match mode {
+        SelectionMode::Char => {
+            let idx = clamp_byte_to_char_boundary(content, offset);
+            return if idx < anchor.start {
+                (idx..anchor.start, true)
+            } else {
+                (anchor.start..idx, false)
+            };
+        }
+        SelectionMode::Word => word_range_at(content, offset),
+        SelectionMode::Line => line_range_at(content, offset),
+    };
+
+    if target.start < anchor.start {
+        (target.start..anchor.end, true)
+    } else if target.end > anchor.end {
+        (anchor.start..target.end, false)
+    } else {
+        (anchor.clone(), false)
+    }
+}
+
+fn move_lines_in_text(
+    content: &mut String,
+    selected_range: Range<usize>,
+    selection_reversed: bool,
+    delta: isize,
+) -> Option<(Range<usize>, bool)> {
+    if delta == 0 || content.is_empty() {
+        return None;
+    }
+
+    let sel_start = clamp_byte_to_char_boundary(content, selected_range.start);
+    let sel_end = clamp_byte_to_char_boundary(content, selected_range.end).max(sel_start);
+    let block_start = content[..sel_start].rfind('\n').map_or(0, |p| p + 1);
+    let end_anchor = if sel_end > sel_start && content.as_bytes()[sel_end - 1] == b'\n' {
+        sel_end - 1
+    } else {
+        sel_end
+    };
+    let block_end = content[end_anchor..]
+        .find('\n')
+        .map_or(content.len(), |p| end_anchor + p);
+
+    if delta < 0 {
+        if block_start == 0 {
+            return None;
+        }
+        let prev_end = block_start - 1;
+        let prev_start = content[..prev_end].rfind('\n').map_or(0, |p| p + 1);
+        let shift = prev_end - prev_start + 1;
+        let replacement = format!("{}\n{}", &content[block_start..block_end], &content[prev_start..prev_end]);
+        content.replace_range(prev_start..block_end, &replacement);
+        let new_start = sel_start - shift;
+        let new_end = (sel_end - shift).min(content.len());
+        Some((new_start..new_end, selection_reversed && new_start < new_end))
+    } else {
+        if block_end >= content.len() {
+            return None;
+        }
+        let next_start = block_end + 1;
+        let next_end = content[next_start..]
+            .find('\n')
+            .map_or(content.len(), |p| next_start + p);
+        let shift = next_end - next_start + 1;
+        let replacement = format!("{}\n{}", &content[next_start..next_end], &content[block_start..block_end]);
+        content.replace_range(block_start..next_end, &replacement);
+        let new_start = (sel_start + shift).min(content.len());
+        let new_end = (sel_end + shift).min(content.len());
+        Some((new_start..new_end, selection_reversed && new_start < new_end))
+    }
+}
+
 #[derive(Clone)]
 struct ChecklistOverlay {
     span: ChecklistBoxSpan,
@@ -75,6 +352,8 @@ pub struct MarkdownEditor {
     redo_stack: Vec<(String, Range<usize>)>,
     scroll_offset_y: f32,
     is_selecting: bool,
+    selection_mode: SelectionMode,
+    selection_anchor: Range<usize>,
     preferred_x: Option<Pixels>,
     layout_cache: Option<Rc<EditorLayoutCache>>,
     last_bounds: Bounds<Pixels>,
@@ -119,6 +398,8 @@ impl MarkdownEditor {
             redo_stack: Vec::new(),
             scroll_offset_y: 0.0,
             is_selecting: false,
+            selection_mode: SelectionMode::Char,
+            selection_anchor: 0..0,
             preferred_x: None,
             layout_cache: None,
             last_bounds: Bounds::default(),
@@ -171,6 +452,9 @@ impl MarkdownEditor {
         self.marked_range = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.is_selecting = false;
+        self.selection_mode = SelectionMode::Char;
+        self.selection_anchor = 0..0;
         self.preferred_x = None;
         cx.notify();
     }
@@ -309,6 +593,23 @@ impl MarkdownEditor {
         }
     }
 
+    fn set_selection(
+        &mut self,
+        range: Range<usize>,
+        reversed: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start = self.clamp_to_char_boundary(range.start);
+        let end = self.clamp_to_char_boundary(range.end).max(start);
+        self.selected_range = start..end;
+        self.selection_reversed = reversed && start < end;
+        self.preferred_x = None;
+        self.ensure_cursor_visible();
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
         let clamped = self.clamp_to_char_boundary(offset);
         self.selected_range = clamped..clamped;
@@ -336,11 +637,7 @@ impl MarkdownEditor {
     }
 
     fn clamp_to_char_boundary(&self, offset: usize) -> usize {
-        let mut idx = offset.min(self.content.len());
-        while idx > 0 && !self.content.is_char_boundary(idx) {
-            idx -= 1;
-        }
-        idx
+        clamp_byte_to_char_boundary(&self.content, offset)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -390,12 +687,8 @@ impl MarkdownEditor {
     }
 
     fn line_bounds_at(&self, offset: usize) -> (usize, usize) {
-        let clamped = self.clamp_to_char_boundary(offset);
-        let start = self.content[..clamped].rfind('\n').map_or(0, |p| p + 1);
-        let end = self.content[clamped..]
-            .find('\n')
-            .map_or(self.content.len(), |p| clamped + p);
-        (start, end)
+        let r = line_range_at(&self.content, offset);
+        (r.start, r.end)
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
@@ -546,14 +839,39 @@ impl MarkdownEditor {
         window.focus(&self.focus_handle, cx);
         let idx = self.index_for_mouse_position(event.position);
         if event.modifiers.shift {
+            self.selection_mode = SelectionMode::Char;
             self.select_to(idx, window, cx);
+            let anchor = if self.selection_reversed {
+                self.selected_range.end
+            } else {
+                self.selected_range.start
+            };
+            self.selection_anchor = anchor..anchor;
         } else {
-            self.move_to(idx, window, cx);
+            let mode = click_selection_mode(event.click_count);
+            self.selection_mode = mode;
+            match mode {
+                SelectionMode::Char => {
+                    self.selection_anchor = idx..idx;
+                    self.move_to(idx, window, cx);
+                }
+                SelectionMode::Word => {
+                    let range = word_range_at(&self.content, idx);
+                    self.selection_anchor = range.clone();
+                    self.set_selection(range, false, window, cx);
+                }
+                SelectionMode::Line => {
+                    let range = line_range_at(&self.content, idx);
+                    self.selection_anchor = range.clone();
+                    self.set_selection(range, false, window, cx);
+                }
+            }
         }
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
         self.is_selecting = false;
+        self.selection_mode = SelectionMode::Char;
     }
 
     fn on_mouse_move(
@@ -564,7 +882,18 @@ impl MarkdownEditor {
     ) {
         if self.is_selecting {
             let idx = self.index_for_mouse_position(event.position);
-            self.select_to(idx, window, cx);
+            match self.selection_mode {
+                SelectionMode::Char => self.select_to(idx, window, cx),
+                SelectionMode::Word | SelectionMode::Line => {
+                    let (range, reversed) = extend_selection_for_mode(
+                        &self.content,
+                        &self.selection_anchor,
+                        idx,
+                        self.selection_mode,
+                    );
+                    self.set_selection(range, reversed, window, cx);
+                }
+            }
         }
     }
 
@@ -589,12 +918,50 @@ impl MarkdownEditor {
         cx.notify();
     }
 
+    fn move_current_line(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let mut trial = self.content.clone();
+        if let Some((new_range, new_reversed)) = move_lines_in_text(
+            &mut trial,
+            self.selected_range.clone(),
+            self.selection_reversed,
+            delta,
+        ) {
+            self.push_undo();
+            self.content = trial;
+            self.mark_content_changed();
+            self.selected_range = new_range;
+            self.selection_reversed = new_reversed;
+            self.marked_range = None;
+            self.preferred_x = None;
+            self.ensure_cursor_visible();
+            window.notify_text_input_changed(&self.focus_handle);
+            (self.on_change)(&self.content, window, cx);
+            cx.notify();
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
         let key = ks.key.as_str();
+
+        if alt && !ctrl && !shift {
+            match key {
+                "up" => {
+                    self.move_current_line(-1, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "down" => {
+                    self.move_current_line(1, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
 
         if ctrl && !alt {
             match key {
@@ -786,6 +1153,10 @@ impl MarkdownEditor {
                     self.replace_text_in_range(None, "\n", window, cx);
                     cx.stop_propagation();
                 }
+                "tab" if shift => {
+                    self.apply_line_transform(window, cx, outdent_lines);
+                    cx.stop_propagation();
+                }
                 "tab" if !shift => {
                     if self.inline_math && self.selected_range.is_empty() {
                         let byte_pos = self.cursor_offset();
@@ -814,12 +1185,42 @@ impl MarkdownEditor {
                             }
                         }
                     }
-                    self.replace_text_in_range(None, "  ", window, cx);
+
+                    let is_multiline = !self.selected_range.is_empty()
+                        && self.content[self.selected_range.clone()].contains('\n');
+                    let (line_start, line_end) = self.line_bounds_at(self.cursor_offset());
+                    let on_list_line =
+                        is_list_or_checklist_line(&self.content[line_start..line_end]);
+
+                    if is_multiline || on_list_line {
+                        self.apply_line_transform(window, cx, indent_lines);
+                    } else {
+                        self.replace_text_in_range(None, "  ", window, cx);
+                    }
                     cx.stop_propagation();
                 }
                 _ => {}
             }
         }
+    }
+
+    fn apply_line_transform(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        transform: fn(&mut String, Range<usize>) -> Range<usize>,
+    ) {
+        self.push_undo();
+        let next_range = transform(&mut self.content, self.selected_range.clone());
+        self.mark_content_changed();
+        self.selected_range = next_range;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.preferred_x = None;
+        self.ensure_cursor_visible();
+        window.notify_text_input_changed(&self.focus_handle);
+        (self.on_change)(&self.content, window, cx);
+        cx.notify();
     }
 }
 
@@ -905,10 +1306,21 @@ impl EntityInputHandler for MarkdownEditor {
             .unwrap_or_else(|| self.selected_range.clone());
 
         let clean = new_text.replace("\r\n", "\n");
+        let check_double_space = range_utf16.is_none()
+            && self.marked_range.is_none()
+            && self.selected_range.is_empty()
+            && clean == " ";
+
         self.content =
             self.content[0..range.start].to_owned() + &clean + &self.content[range.end..];
+        let mut next = range.start + clean.len();
+        if check_double_space {
+            if let Some(indented_cursor) = handle_double_space_sublist(&mut self.content, next) {
+                next = indented_cursor;
+            }
+        }
+
         self.mark_content_changed();
-        let next = range.start + clean.len();
         self.selected_range = next..next;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -1539,5 +1951,252 @@ impl Element for MarkdownEditorElement {
         if let Some(cursor) = prepaint.cursor_quad.take() {
             window.paint_quad(cursor);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_click_selection_mode_cycles() {
+        assert_eq!(click_selection_mode(0), SelectionMode::Char);
+        assert_eq!(click_selection_mode(1), SelectionMode::Char);
+        assert_eq!(click_selection_mode(2), SelectionMode::Word);
+        assert_eq!(click_selection_mode(3), SelectionMode::Line);
+        assert_eq!(click_selection_mode(4), SelectionMode::Char);
+        assert_eq!(click_selection_mode(5), SelectionMode::Word);
+        assert_eq!(click_selection_mode(6), SelectionMode::Line);
+    }
+
+    #[test]
+    fn test_word_range_at_boundaries_and_utf8() {
+        assert_eq!(word_range_at("", 0), 0..0);
+
+        let text = "hello_1   world..café\n\nnext";
+        // Word start, middle, and trailing edge before spaces
+        assert_eq!(&text[word_range_at(text, 0)], "hello_1");
+        assert_eq!(&text[word_range_at(text, 3)], "hello_1");
+        assert_eq!(&text[word_range_at(text, 7)], "hello_1");
+
+        // Inside horizontal whitespace run
+        assert_eq!(&text[word_range_at(text, 8)], "   ");
+        assert_eq!(&text[word_range_at(text, 9)], "   ");
+
+        // Trailing edge before punctuation prefers the word
+        assert_eq!(&text[word_range_at(text, 15)], "world");
+        // Middle of punctuation run
+        assert_eq!(&text[word_range_at(text, 16)], "..");
+
+        // Multi-byte UTF-8 word and EOF
+        let cafe_start = text.find("café").unwrap();
+        let cafe_end = cafe_start + "café".len();
+        assert_eq!(&text[word_range_at(text, cafe_start + 3)], "café");
+        assert_eq!(&text[word_range_at(text, cafe_end)], "café");
+        assert_eq!(&text[word_range_at(text, text.len())], "next");
+
+        // Empty line between newlines stays empty
+        let empty_line = text.find("\n\n").unwrap() + 1;
+        assert_eq!(word_range_at(text, empty_line), empty_line..empty_line);
+    }
+
+    #[test]
+    fn test_line_range_at() {
+        let text = "first line\n\ncafé third\nlast";
+        assert_eq!(&text[line_range_at(text, 0)], "first line");
+        assert_eq!(&text[line_range_at(text, 5)], "first line");
+        assert_eq!(&text[line_range_at(text, 10)], "first line");
+
+        // Empty middle row
+        assert_eq!(line_range_at(text, 11), 11..11);
+
+        // Multi-byte UTF-8 row and last row
+        let third_pos = text.find("third").unwrap();
+        assert_eq!(&text[line_range_at(text, third_pos)], "café third");
+        assert_eq!(&text[line_range_at(text, text.len())], "last");
+    }
+
+    #[test]
+    fn test_extend_selection_for_word_and_line_modes() {
+        let text = "one two three\nfour five\nsix";
+
+        // Word-wise drag extension: forward, backward, and jitter within anchor
+        let anchor_word = word_range_at(text, 5); // "two" (4..7)
+        assert_eq!(&text[anchor_word.clone()], "two");
+
+        let (fwd, fwd_rev) = extend_selection_for_mode(text, &anchor_word, 10, SelectionMode::Word);
+        assert_eq!((&text[fwd], fwd_rev), ("two three", false));
+
+        let (bwd, bwd_rev) = extend_selection_for_mode(text, &anchor_word, 1, SelectionMode::Word);
+        assert_eq!((&text[bwd], bwd_rev), ("one two", true));
+
+        let (jit, jit_rev) = extend_selection_for_mode(text, &anchor_word, 6, SelectionMode::Word);
+        assert_eq!((jit, jit_rev), (anchor_word, false));
+
+        // Line-wise drag extension: forward, backward, and jitter within anchor
+        let anchor_line = line_range_at(text, 16); // "four five" (14..23)
+        assert_eq!(&text[anchor_line.clone()], "four five");
+
+        let (lfwd, lfwd_rev) =
+            extend_selection_for_mode(text, &anchor_line, text.len(), SelectionMode::Line);
+        assert_eq!((&text[lfwd], lfwd_rev), ("four five\nsix", false));
+
+        let (lbwd, lbwd_rev) = extend_selection_for_mode(text, &anchor_line, 2, SelectionMode::Line);
+        assert_eq!((&text[lbwd], lbwd_rev), ("one two three\nfour five", true));
+
+        let (ljit, ljit_rev) = extend_selection_for_mode(text, &anchor_line, 19, SelectionMode::Line);
+        assert_eq!((ljit, ljit_rev), (anchor_line, false));
+    }
+
+    #[test]
+    fn test_word_range_at_common_tokens() {
+        // Hex colors and tags with #
+        let hex = "color: #ffffff; bg: \"#1a2b3c80\" #todo";
+        let hex_pos = hex.find("#ffffff").unwrap();
+        assert_eq!(&hex[word_range_at(hex, hex_pos)], "#ffffff");
+        assert_eq!(&hex[word_range_at(hex, hex_pos + 3)], "#ffffff");
+        assert_eq!(&hex[word_range_at(hex, hex_pos + 7)], "#ffffff");
+
+        let hex8_pos = hex.find("#1a2b3c80").unwrap();
+        assert_eq!(&hex[word_range_at(hex, hex8_pos + 1)], "#1a2b3c80");
+        let todo_pos = hex.find("#todo").unwrap();
+        assert_eq!(&hex[word_range_at(hex, todo_pos)], "#todo");
+
+        // Markdown headings and double hashes do not attach a single #
+        let heading = "## Heading ##nospace";
+        assert_eq!(&heading[word_range_at(heading, 0)], "##");
+        assert_eq!(&heading[word_range_at(heading, 3)], "Heading");
+        let nospace = heading.find("nospace").unwrap();
+        assert_eq!(&heading[word_range_at(heading, nospace)], "nospace");
+        assert_eq!(&heading[word_range_at(heading, nospace - 1)], "##");
+
+        // RxJS / JS / shell $ identifiers
+        let rx = "this.item$ $item \"$HOME\" /bin";
+        let item_pos = rx.find("item$").unwrap();
+        assert_eq!(&rx[word_range_at(rx, item_pos)], "item$");
+        assert_eq!(&rx[word_range_at(rx, item_pos + 4)], "item$");
+        assert_eq!(&rx[word_range_at(rx, item_pos + 5)], "item$");
+
+        let dollar_item = rx.find("$item").unwrap();
+        assert_eq!(&rx[word_range_at(rx, dollar_item)], "$item");
+        assert_eq!(&rx[word_range_at(rx, dollar_item + 3)], "$item");
+
+        let home_pos = rx.find("$HOME").unwrap();
+        assert_eq!(&rx[word_range_at(rx, home_pos + 2)], "$HOME");
+        assert_eq!(&rx[word_range_at(rx, 0)], "this");
+
+        // @decorators / @mentions vs email addresses & standalone @
+        let at_text = "@Component user@example.com @";
+        assert_eq!(&at_text[word_range_at(at_text, 0)], "@Component");
+        assert_eq!(&at_text[word_range_at(at_text, 4)], "@Component");
+        let user_pos = at_text.find("user").unwrap();
+        let email_at = at_text.find("user@").unwrap() + "user".len();
+        assert_eq!(&at_text[word_range_at(at_text, user_pos)], "user");
+        // Trailing edge of `user` before `@` selects `user`, and clicking `example` does not attach `@`
+        assert_eq!(&at_text[word_range_at(at_text, email_at)], "user");
+        assert_eq!(&at_text[word_range_at(at_text, email_at + 2)], "example");
+        let lone_at = at_text.rfind('@').unwrap();
+        assert_eq!(&at_text[word_range_at(at_text, lone_at)], "@");
+
+        // Currencies, decimals, and percentages
+        let nums = "$12.50 €49.99 £20 20% 12.5% 100. Hello! 10-5 foo.bar";
+        assert_eq!(&nums[word_range_at(nums, 0)], "$12.50");
+        assert_eq!(&nums[word_range_at(nums, 3)], "$12.50"); // on '.'
+        assert_eq!(&nums[word_range_at(nums, 6)], "$12.50"); // trailing edge
+
+        let eur_pos = nums.find("€49.99").unwrap();
+        assert_eq!(&nums[word_range_at(nums, eur_pos)], "€49.99");
+        assert_eq!(&nums[word_range_at(nums, eur_pos + "€".len() + 2)], "€49.99");
+
+        let gbp_pos = nums.find("£20").unwrap();
+        assert_eq!(&nums[word_range_at(nums, gbp_pos)], "£20");
+
+        let pct_pos = nums.find("20%").unwrap();
+        assert_eq!(&nums[word_range_at(nums, pct_pos)], "20%");
+        assert_eq!(&nums[word_range_at(nums, pct_pos + 2)], "20%");
+        assert_eq!(&nums[word_range_at(nums, pct_pos + 3)], "20%");
+
+        let dec_pct_pos = nums.find("12.5%").unwrap();
+        assert_eq!(&nums[word_range_at(nums, dec_pct_pos + 2)], "12.5%");
+
+        // Boundaries that must stay separate
+        let dot_num = nums.find("100.").unwrap();
+        assert_eq!(&nums[word_range_at(nums, dot_num + 1)], "100");
+        let hello_pos = nums.find("Hello!").unwrap();
+        assert_eq!(&nums[word_range_at(nums, hello_pos + 5)], "Hello");
+        let minus_pos = nums.find("10-5").unwrap();
+        assert_eq!(&nums[word_range_at(nums, minus_pos)], "10");
+        let foo_pos = nums.find("foo.bar").unwrap();
+        assert_eq!(&nums[word_range_at(nums, foo_pos)], "foo");
+        assert_eq!(&nums[word_range_at(nums, foo_pos + 4)], "bar");
+
+        // Word-wise drag extension across #ffffff and item$
+        let drag_doc = "bg #ffffff item$ end";
+        let anchor = word_range_at(drag_doc, 4); // "#ffffff"
+        assert_eq!(&drag_doc[anchor.clone()], "#ffffff");
+        let (ext, rev) = extend_selection_for_mode(drag_doc, &anchor, 13, SelectionMode::Word);
+        assert_eq!((&drag_doc[ext], rev), ("#ffffff item$", false));
+    }
+
+    #[test]
+    fn test_move_lines_in_text() {
+        // Single-line and empty docs are no-ops
+        let mut empty = String::new();
+        assert_eq!(move_lines_in_text(&mut empty, 0..0, false, -1), None);
+        assert_eq!(move_lines_in_text(&mut empty, 0..0, false, 1), None);
+
+        let mut single = "only line".to_string();
+        assert_eq!(move_lines_in_text(&mut single, 3..3, false, -1), None);
+        assert_eq!(move_lines_in_text(&mut single, 3..3, false, 1), None);
+        assert_eq!(single, "only line");
+
+        // Move middle row up then back down, preserving exact cursor column
+        let mut doc = "first\nsecond\nthird".to_string();
+        let col = doc.find("cond").unwrap(); // cursor at 'c' in "second"
+        let (r1, rev1) = move_lines_in_text(&mut doc, col..col, false, -1).unwrap();
+        assert_eq!(doc, "second\nfirst\nthird");
+        assert!(!rev1);
+        assert_eq!(&doc[r1.start..], "cond\nfirst\nthird");
+
+        // Top row cannot move up further
+        assert_eq!(move_lines_in_text(&mut doc, r1.clone(), false, -1), None);
+
+        // Move down twice to bottom
+        let (r2, _) = move_lines_in_text(&mut doc, r1, false, 1).unwrap();
+        assert_eq!(doc, "first\nsecond\nthird");
+        assert_eq!(r2, col..col);
+        let (r3, _) = move_lines_in_text(&mut doc, r2, false, 1).unwrap();
+        assert_eq!(doc, "first\nthird\nsecond");
+        assert_eq!(&doc[r3.start..], "cond");
+
+        // Bottom row cannot move down further
+        assert_eq!(move_lines_in_text(&mut doc, r3, false, 1), None);
+
+        // Trailing newline / empty line moves cleanly down and back up
+        let mut trailing = "alpha\n".to_string();
+        let (rt1, _) = move_lines_in_text(&mut trailing, 2..2, false, 1).unwrap();
+        assert_eq!(trailing, "\nalpha");
+        assert_eq!(&trailing[rt1.start..], "pha");
+        let (rt2, _) = move_lines_in_text(&mut trailing, rt1, false, -1).unwrap();
+        assert_eq!(trailing, "alpha\n");
+        assert_eq!(rt2, 2..2);
+
+        // Multi-byte UTF-8 rows keep valid cursor boundaries
+        let mut utf8 = "café\n日本語\n🚀".to_string();
+        let jp_mid = utf8.find('本').unwrap();
+        let (ru, _) = move_lines_in_text(&mut utf8, jp_mid..jp_mid, false, -1).unwrap();
+        assert_eq!(utf8, "日本語\ncafé\n🚀");
+        assert!(utf8[ru.start..].starts_with('本'));
+
+        // Multi-line selection (including reversed and trailing newline moved to EOF)
+        let mut multi = "aaa\nbbb\nccc".to_string();
+        let (rm1, mrev1) = move_lines_in_text(&mut multi, 0..8, true, 1).unwrap();
+        assert_eq!(multi, "ccc\naaa\nbbb");
+        assert!(mrev1);
+        assert_eq!(&multi[rm1.clone()], "aaa\nbbb");
+        let (rm2, mrev2) = move_lines_in_text(&mut multi, rm1, true, -1).unwrap();
+        assert_eq!(multi, "aaa\nbbb\nccc");
+        assert!(mrev2);
+        assert_eq!(&multi[rm2], "aaa\nbbb");
     }
 }
