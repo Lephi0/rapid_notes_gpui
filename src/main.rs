@@ -68,7 +68,9 @@ const GRID_FLYOUT_CLOSE_SECS: f32 = 0.24;
 const GRID_FLYOUT_STAGGER_SECS: f32 = 0.018;
 const GRID_FLYOUT_MAX_STAGGER_SECS: f32 = 0.072;
 const SLIDE_ANIM_SECS: f32 = 0.16;
-const GLANCE_POOL_TTL: Duration = Duration::from_secs(20);
+const MAX_GLANCE_PREWARM_POOL: usize = 16;
+const GLANCE_PREWARM_DELAY: Duration = Duration::from_millis(120);
+const GLANCE_PREWARM_INTERVAL: Duration = Duration::from_millis(45);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -103,6 +105,8 @@ struct GlanceCardWindowEntry {
     hwnd: Option<isize>,
     cloaked: bool,
     last_pos_px: Option<[i32; 2]>,
+    synced_is_light: bool,
+    synced_always_on_top: bool,
 }
 
 struct GlanceBackdropWindowEntry {
@@ -365,7 +369,8 @@ struct RapidNotesApp {
     glance_needs_backdrop: bool,
     glance_pooled_windows: Vec<GlanceCardWindowEntry>,
     glance_pool_card_size_px: Option<[i32; 2]>,
-    glance_pool_expire_at: Option<Instant>,
+    glance_prewarm_ready: bool,
+    glance_last_prewarm_at: Option<Instant>,
     glance_finalize_frames: u8,
     glance_pending_finalize_focus: bool,
     pending_trim_frames: u8,
@@ -561,7 +566,8 @@ impl RapidNotesApp {
             glance_needs_backdrop: false,
             glance_pooled_windows: Vec::new(),
             glance_pool_card_size_px: None,
-            glance_pool_expire_at: None,
+            glance_prewarm_ready: false,
+            glance_last_prewarm_at: None,
             glance_finalize_frames: 0,
             glance_pending_finalize_focus: false,
             pending_trim_frames: 0,
@@ -619,12 +625,13 @@ impl RapidNotesApp {
                         || app.pending_trim_frames > 0
                     {
                         Some(Duration::from_millis(16))
+                    } else if app.can_prewarm_glance_pool() {
+                        Some(GLANCE_PREWARM_INTERVAL)
                     } else if !app.window_hidden
                         || app.notes_dirty_since.is_some()
                         || app.pos_dirty_since.is_some()
                         || app.nav_flash_until.is_some()
                         || app.settings_window.is_some()
-                        || app.glance_pool_expire_at.is_some()
                     {
                         Some(Duration::from_millis(120))
                     } else {
@@ -802,15 +809,7 @@ impl RapidNotesApp {
             }
         }
 
-        if self.view_mode == ViewMode::Editor
-            && self.glance_finalize_frames == 0
-            && self
-                .glance_pool_expire_at
-                .is_some_and(|exp| Instant::now() >= exp)
-        {
-            self.destroy_glance_pool(cx);
-            self.pending_trim_frames = 3;
-        }
+        self.prewarm_glance_pool_step(window, cx);
 
         if self.pending_trim_frames > 0 {
             self.pending_trim_frames -= 1;
@@ -924,8 +923,9 @@ impl RapidNotesApp {
         self.backdrop
             .sync(self.hwnd, BackgroundMode::FrostedGlass, is_light);
         if self.view_mode == ViewMode::Grid {
-            for card in &self.glance_card_windows {
+            for card in &mut self.glance_card_windows {
                 sync_window_blur(card.hwnd, BackgroundMode::FrostedGlass, is_light);
+                card.synced_is_light = is_light;
             }
         }
     }
@@ -1031,8 +1031,9 @@ impl RapidNotesApp {
     }
 
     fn destroy_glance_pool(&mut self, cx: &mut App) {
-        self.glance_pool_expire_at = None;
         self.glance_pool_card_size_px = None;
+        self.glance_prewarm_ready = false;
+        self.glance_last_prewarm_at = None;
         for entry in self.glance_pooled_windows.drain(..) {
             let _ = entry.handle.update(cx, |_, win, _| win.remove_window());
         }
@@ -1042,7 +1043,8 @@ impl RapidNotesApp {
         self.glance_needs_backdrop = false;
         self.close_glance_backdrop_window(cx);
         self.glance_pool_card_size_px = Some(self.glance_card_size_px);
-        self.glance_pool_expire_at = Some(Instant::now() + GLANCE_POOL_TTL);
+        self.glance_prewarm_ready = false;
+        self.glance_last_prewarm_at = None;
         for mut entry in self.glance_card_windows.drain(..) {
             set_window_border_color(entry.hwnd, None);
             set_window_cloaked(entry.hwnd, true);
@@ -1050,6 +1052,143 @@ impl RapidNotesApp {
             entry.cloaked = true;
             entry.last_pos_px = None;
             self.glance_pooled_windows.push(entry);
+        }
+    }
+
+    fn can_prewarm_glance_pool(&self) -> bool {
+        !self.window_hidden
+            && self.view_mode == ViewMode::Editor
+            && self.startup_frames >= 5
+            && self.uncloak_frames_remaining == 0
+            && self.glance_finalize_frames == 0
+            && self.slide_started_at.is_none()
+            && !self.resizing_drag
+            && self.settings_window.is_none()
+            && !self.glance_prewarm_ready
+    }
+
+    fn prewarm_glance_pool_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_prewarm_glance_pool() {
+            return;
+        }
+        if self.shown_at.elapsed() < GLANCE_PREWARM_DELAY {
+            return;
+        }
+        if self
+            .glance_last_prewarm_at
+            .is_some_and(|t| t.elapsed() < GLANCE_PREWARM_INTERVAL)
+        {
+            return;
+        }
+
+        let work_rect = get_monitor_work_area_for_hwnd(self.hwnd, self.last_observed_pos_px);
+        let ppp = window.scale_factor().max(1.0);
+        let work_w_l = ((work_rect[2] - work_rect[0]).max(1) as f32 / ppp)
+            .round()
+            .max(320.0);
+        let work_h_l = ((work_rect[3] - work_rect[1]).max(1) as f32 / ppp)
+            .round()
+            .max(240.0);
+        let total_cards = self.notes.notes.len() + 1;
+        let layout = GridLayout::compute(work_w_l, work_h_l, self.editor_logical_size(), total_cards);
+        let card_size_px = [
+            (layout.card_w * ppp).round() as i32,
+            (layout.card_h * ppp).round() as i32,
+        ];
+        if self
+            .glance_pool_card_size_px
+            .is_some_and(|sz| sz != card_size_px)
+        {
+            self.destroy_glance_pool(cx);
+        }
+
+        let style = self.current_glass_style();
+        let max_lines =
+            ((layout.card_h / (self.config.editor_font_size * 1.2)).ceil() as usize).clamp(12, 80);
+        self.ensure_grid_preview_cache(&style.palette(), max_lines);
+
+        let scroll_y = layout.initial_scroll_y_for(self.notes.active_idx, work_h_l);
+        let desired_pool = (0..total_cards)
+            .filter(|&idx| idx != self.notes.active_idx)
+            .filter(|&idx| {
+                let y = layout.card_target_pos(idx)[1] - scroll_y;
+                y + layout.card_h > 0.0 && y < work_h_l
+            })
+            .count()
+            .min(MAX_GLANCE_PREWARM_POOL);
+
+        if self.glance_pooled_windows.len() >= desired_pool {
+            self.glance_prewarm_ready = true;
+            self.glance_last_prewarm_at = None;
+            if !self.glance_pooled_windows.is_empty() {
+                self.pending_trim_frames = self.pending_trim_frames.max(3);
+            }
+            return;
+        }
+
+        let is_light = style.is_light();
+        let always_on_top = self.config.always_on_top;
+        let placeholder_state = self.build_glance_card_state(0, &style);
+        let main_entity = cx.entity().clone();
+        let main_win = window.window_handle();
+        let opts = glass_window_options(
+            "Rapid Notes Card",
+            size(px(layout.card_w), px(layout.card_h)),
+            false,
+        );
+
+        let mut created_hwnd = None;
+        let mut created_entity = None;
+        if let Ok(handle) = cx.open_window(opts, |win, cx| {
+            let c_hwnd = extract_hwnd(win);
+            created_hwnd = c_hwnd;
+            configure_tray_only_window(c_hwnd);
+            set_window_always_on_top(c_hwnd, always_on_top);
+            sync_window_blur(c_hwnd, BackgroundMode::FrostedGlass, is_light);
+            set_window_cloaked(c_hwnd, true);
+            hide_window(c_hwnd);
+
+            let main_entity = main_entity.clone();
+            let main_win = main_win;
+            let view = cx.new(|cx| {
+                GlanceCardWindowView::new(
+                    placeholder_state,
+                    TOP_BAR_HEIGHT,
+                    BOTTOM_BAR_HEIGHT,
+                    move |action, cx| {
+                        let main_entity = main_entity.clone();
+                        let main_win = main_win;
+                        cx.defer(move |cx| {
+                            let _ = main_win.update(cx, |_, win, cx| {
+                                main_entity.update(cx, |app, cx| {
+                                    app.handle_glance_action(action, win, cx);
+                                });
+                            });
+                        });
+                    },
+                    cx,
+                )
+            });
+            created_entity = Some(view.downgrade());
+            view
+        }) && let Some(entity) = created_entity
+        {
+            self.glance_pooled_windows.push(GlanceCardWindowEntry {
+                card_idx: usize::MAX,
+                handle,
+                entity,
+                hwnd: created_hwnd,
+                cloaked: true,
+                last_pos_px: None,
+                synced_is_light: is_light,
+                synced_always_on_top: always_on_top,
+            });
+            self.glance_pool_card_size_px = Some(card_size_px);
+            self.glance_last_prewarm_at = Some(Instant::now());
+            if self.glance_pooled_windows.len() >= desired_pool {
+                self.glance_prewarm_ready = true;
+                self.pending_trim_frames = self.pending_trim_frames.max(3);
+            }
         }
     }
 
@@ -1166,8 +1305,14 @@ impl RapidNotesApp {
             pooled.card_idx = card_idx;
             pooled.cloaked = true;
             pooled.last_pos_px = Some(initial_pos_px);
-            set_window_always_on_top(pooled.hwnd, self.config.always_on_top);
-            sync_window_blur(pooled.hwnd, BackgroundMode::FrostedGlass, is_light);
+            if pooled.synced_always_on_top != self.config.always_on_top {
+                set_window_always_on_top(pooled.hwnd, self.config.always_on_top);
+                pooled.synced_always_on_top = self.config.always_on_top;
+            }
+            if pooled.synced_is_light != is_light {
+                sync_window_blur(pooled.hwnd, BackgroundMode::FrostedGlass, is_light);
+                pooled.synced_is_light = is_light;
+            }
             set_window_border_color(pooled.hwnd, None);
             set_window_cloaked(pooled.hwnd, true);
             position_window_px_no_activate(pooled.hwnd, initial_pos_px, size_px);
@@ -1230,6 +1375,8 @@ impl RapidNotesApp {
                 hwnd: created_hwnd,
                 cloaked: true,
                 last_pos_px: Some(initial_pos_px),
+                synced_is_light: is_light,
+                synced_always_on_top: self.config.always_on_top,
             });
             return true;
         }
@@ -1523,6 +1670,7 @@ impl RapidNotesApp {
             self.ensure_dwm_synced();
         }
 
+        self.destroy_glance_pool(cx);
         self.startup_hide_after_warmup = false;
         self.uncloak_frames_remaining = 0;
         self.cloak_started_this_frame = false;
@@ -1554,6 +1702,8 @@ impl RapidNotesApp {
             self.glance_pending_finalize_focus = false;
             self.backdrop.invalidate();
         }
+        self.glance_prewarm_ready = false;
+        self.glance_last_prewarm_at = None;
         self.startup_hide_after_warmup = false;
         self.window_hidden = false;
         self.shown_at = Instant::now();
@@ -1643,7 +1793,6 @@ impl RapidNotesApp {
             entry.last_pos_px = None;
             self.glance_pooled_windows.push(entry);
         }
-        self.glance_pool_expire_at = None;
         self.notes.save_all_dirty();
         self.saved_editor_pos_px = get_window_pos_px(self.hwnd).or(self.last_observed_pos_px);
         let work_rect = get_monitor_work_area_for_hwnd(self.hwnd, self.saved_editor_pos_px);
@@ -1896,7 +2045,8 @@ impl RapidNotesApp {
                 self.glance_pooled_windows.push(extra);
             }
             self.glance_pool_card_size_px = Some(self.glance_card_size_px);
-            self.glance_pool_expire_at = Some(Instant::now() + GLANCE_POOL_TTL);
+            self.glance_prewarm_ready = false;
+            self.glance_last_prewarm_at = None;
 
             if let Some(cover_hwnd) = self.glance_card_windows[0].hwnd {
                 position_window_px_no_activate(
@@ -1990,11 +2140,13 @@ impl RapidNotesApp {
         self.config.always_on_top = enabled;
         self.wake_state.set_always_on_top(enabled);
         set_window_always_on_top(self.hwnd, enabled);
-        for card in &self.glance_card_windows {
+        for card in &mut self.glance_card_windows {
             set_window_always_on_top(card.hwnd, enabled);
+            card.synced_always_on_top = enabled;
         }
-        for card in &self.glance_pooled_windows {
+        for card in &mut self.glance_pooled_windows {
             set_window_always_on_top(card.hwnd, enabled);
+            card.synced_always_on_top = enabled;
         }
         if let Some(ref b) = self.glance_backdrop_window {
             set_window_always_on_top(b.hwnd, enabled);
@@ -2240,6 +2392,7 @@ impl RapidNotesApp {
                     .unwrap_or_default();
                 self.editor.update(cx, |ed, cx| ed.set_content(new_content, true, cx));
                 self.sync_config_note_metadata();
+                self.glance_prewarm_ready = false;
                 let _ = self.config.save();
             }
             SettingsAction::OpenNotesFolder => {
@@ -2351,6 +2504,7 @@ impl RapidNotesApp {
         self.notes.create_note();
         self.notes_version = self.notes_version.wrapping_add(1);
         self.sync_config_note_metadata();
+        self.glance_prewarm_ready = false;
         let _ = self.config.save();
         self.grid_selected_idx = self.notes.active_idx;
         let text = self
