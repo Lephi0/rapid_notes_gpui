@@ -461,7 +461,9 @@ impl RapidNotesApp {
             windows_is_light,
         )
         .with_custom_tint_rgb(config.glass_tint_color)
-        .with_pattern(config.background_pattern);
+        .with_pattern(config.background_pattern)
+        .with_pattern_opacity(config.background_pattern_opacity)
+        .with_pattern_grid_size(config.background_pattern_grid_size);
         let palette = glass_style.palette();
 
         let initial_content = notes
@@ -885,6 +887,8 @@ impl RapidNotesApp {
         )
         .with_custom_tint_rgb(self.config.glass_tint_color)
         .with_pattern(self.config.background_pattern)
+        .with_pattern_opacity(self.config.background_pattern_opacity)
+        .with_pattern_grid_size(self.config.background_pattern_grid_size)
     }
 
     fn sync_child_styles(&mut self, cx: &mut Context<Self>) {
@@ -2351,6 +2355,33 @@ impl RapidNotesApp {
             }
             SettingsAction::SetBackgroundPattern(pattern) => {
                 self.config.background_pattern = pattern;
+                let _ = self.config.save();
+                if self.view_mode == ViewMode::Grid {
+                    self.sync_all_glance_window_states(cx);
+                }
+                self.destroy_glance_pool(cx);
+                self.pending_trim_frames = 3;
+            }
+            SettingsAction::SetBackgroundPatternOpacity(op) => {
+                let prev = self.config.background_pattern_opacity;
+                self.config.background_pattern_opacity = op;
+                self.config.clamp_values();
+                if (self.config.background_pattern_opacity - prev).abs() < 1e-4 {
+                    return;
+                }
+                let _ = self.config.save();
+                if self.view_mode == ViewMode::Grid {
+                    self.sync_all_glance_window_states(cx);
+                }
+                self.destroy_glance_pool(cx);
+            }
+            SettingsAction::SetBackgroundPatternGridSize(sz) => {
+                let prev = self.config.background_pattern_grid_size;
+                self.config.background_pattern_grid_size = sz;
+                self.config.clamp_values();
+                if (self.config.background_pattern_grid_size - prev).abs() < 1e-4 {
+                    return;
+                }
                 let _ = self.config.save();
                 if self.view_mode == ViewMode::Grid {
                     self.sync_all_glance_window_states(cx);

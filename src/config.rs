@@ -2,7 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-pub use gpui_glass_ui::{GlassBackgroundPattern, GlassTintPreset, DEFAULT_EDITOR_FONT};
+pub use gpui_glass_ui::{
+    GlassBackgroundPattern, GlassTintPreset, DEFAULT_EDITOR_FONT,
+    DEFAULT_GLASS_PATTERN_GRID_SIZE, DEFAULT_GLASS_PATTERN_OPACITY, MAX_GLASS_PATTERN_GRID_SIZE,
+    MAX_GLASS_PATTERN_OPACITY, MIN_GLASS_PATTERN_GRID_SIZE, MIN_GLASS_PATTERN_OPACITY,
+};
 
 const CONFIG_FILE_NAME: &str = "rapid_notes_config.json";
 
@@ -229,6 +233,8 @@ pub struct AppConfig {
     pub glass_tint_color: Option<[u8; 3]>,
     pub glass_tint_opacity: f32,
     pub background_pattern: GlassBackgroundPattern,
+    pub background_pattern_opacity: f32,
+    pub background_pattern_grid_size: f32,
     pub editor_font: String,
     pub editor_font_size: f32,
     pub markdown_highlighting: bool,
@@ -255,6 +261,8 @@ impl Default for AppConfig {
             glass_tint_color: None,
             glass_tint_opacity: 0.56,
             background_pattern: GlassBackgroundPattern::None,
+            background_pattern_opacity: DEFAULT_GLASS_PATTERN_OPACITY,
+            background_pattern_grid_size: DEFAULT_GLASS_PATTERN_GRID_SIZE,
             editor_font: DEFAULT_EDITOR_FONT.to_string(),
             editor_font_size: 15.0,
             markdown_highlighting: true,
@@ -301,6 +309,12 @@ impl AppConfig {
         self.window_size[0] = self.window_size[0].clamp(340.0, 1400.0);
         self.window_size[1] = self.window_size[1].clamp(260.0, 1000.0);
         self.glass_tint_opacity = self.glass_tint_opacity.clamp(0.05, 1.0);
+        self.background_pattern_opacity = self
+            .background_pattern_opacity
+            .clamp(MIN_GLASS_PATTERN_OPACITY, MAX_GLASS_PATTERN_OPACITY);
+        self.background_pattern_grid_size = self
+            .background_pattern_grid_size
+            .clamp(MIN_GLASS_PATTERN_GRID_SIZE, MAX_GLASS_PATTERN_GRID_SIZE);
         self.editor_font_size = self.editor_font_size.clamp(10.0, 32.0);
         if self.editor_font.trim().is_empty() {
             self.editor_font = DEFAULT_EDITOR_FONT.to_string();
@@ -343,6 +357,11 @@ mod tests {
         assert_eq!(cfg.open_monitor, OpenMonitor::MainMonitor);
         assert_eq!(cfg.glass_tint_color, None);
         assert_eq!(cfg.background_pattern, GlassBackgroundPattern::None);
+        assert_eq!(cfg.background_pattern_opacity, DEFAULT_GLASS_PATTERN_OPACITY);
+        assert_eq!(
+            cfg.background_pattern_grid_size,
+            DEFAULT_GLASS_PATTERN_GRID_SIZE
+        );
 
         cfg.editor_font = "Consolas".to_string();
         cfg.editor_font_size = 18.0;
@@ -351,8 +370,12 @@ mod tests {
         cfg.glass_tint_opacity = 1.0;
         cfg.glass_tint_color = Some([28, 42, 64]);
         cfg.background_pattern = GlassBackgroundPattern::Dotted;
+        cfg.background_pattern_opacity = 0.72;
+        cfg.background_pattern_grid_size = 36.0;
         cfg.clamp_values();
         assert_eq!(cfg.glass_tint_opacity, 1.0);
+        assert_eq!(cfg.background_pattern_opacity, 0.72);
+        assert_eq!(cfg.background_pattern_grid_size, 36.0);
 
         let json = serde_json::to_string(&cfg).expect("serialize config");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize config");
@@ -363,9 +386,11 @@ mod tests {
         assert_eq!(parsed.glass_tint_opacity, 1.0);
         assert_eq!(parsed.glass_tint_color, Some([28, 42, 64]));
         assert_eq!(parsed.background_pattern, GlassBackgroundPattern::Dotted);
+        assert_eq!(parsed.background_pattern_opacity, 0.72);
+        assert_eq!(parsed.background_pattern_grid_size, 36.0);
 
         let partial: AppConfig = serde_json::from_str(
-            r#"{"editor_font_size": 99.0, "glass_tint_opacity": 1.5, "keybinds": {"toggle_preview": "Ctrl+Shift+P"}}"#,
+            r#"{"editor_font_size": 99.0, "glass_tint_opacity": 1.5, "background_pattern_opacity": 5.0, "background_pattern_grid_size": 2.0, "keybinds": {"toggle_preview": "Ctrl+Shift+P"}}"#,
         )
         .expect("partial json");
         let mut clamped = partial;
@@ -374,6 +399,25 @@ mod tests {
         assert_eq!(clamped.glass_tint_opacity, 1.0);
         assert_eq!(clamped.glass_tint_color, None);
         assert_eq!(clamped.background_pattern, GlassBackgroundPattern::None);
+        assert_eq!(
+            clamped.background_pattern_opacity,
+            MAX_GLASS_PATTERN_OPACITY
+        );
+        assert_eq!(
+            clamped.background_pattern_grid_size,
+            MIN_GLASS_PATTERN_GRID_SIZE
+        );
         assert_eq!(clamped.keybinds.global_toggle_app, "Win+Shift+A");
+
+        let legacy_partial: AppConfig = serde_json::from_str(r#"{"editor_font_size": 14.0}"#)
+            .expect("legacy partial json");
+        assert_eq!(
+            legacy_partial.background_pattern_opacity,
+            DEFAULT_GLASS_PATTERN_OPACITY
+        );
+        assert_eq!(
+            legacy_partial.background_pattern_grid_size,
+            DEFAULT_GLASS_PATTERN_GRID_SIZE
+        );
     }
 }

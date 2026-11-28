@@ -10,7 +10,8 @@ use gpui_glass_ui::{
     ui_font, GlassBackgroundPattern, GlassButton, GlassCard, GlassCheckbox, GlassColorPicker,
     GlassIconKind, GlassKeybindRow, GlassListRow, GlassSegmentedControl, GlassSliderRow,
     GlassStatusPill, GlassStyle, GlassTabBar, GlassTabItem, GlassTextInput, GlassTitlebar,
-    GlassToggleRow, KeybindRowAction, SystemFontOption,
+    GlassToggleRow, KeybindRowAction, SystemFontOption, MAX_GLASS_PATTERN_GRID_SIZE,
+    MIN_GLASS_PATTERN_GRID_SIZE,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -55,6 +56,8 @@ pub enum SettingsAction {
     SetTintColor(Option<[u8; 3]>),
     SetTintOpacity(f32),
     SetBackgroundPattern(GlassBackgroundPattern),
+    SetBackgroundPatternOpacity(f32),
+    SetBackgroundPatternGridSize(f32),
     SetWindowWidth(f32),
     SetWindowHeight(f32),
     RecordingChanged(Option<RecordingTarget>),
@@ -559,6 +562,58 @@ impl SettingsWindowView {
                             }
                         }),
                     )
+                    .when(cfg.background_pattern != GlassBackgroundPattern::None, |el| {
+                        let opacity_label = match cfg.background_pattern {
+                            GlassBackgroundPattern::Dotted => "Dot Opacity",
+                            _ => "Grid Opacity",
+                        };
+                        el.child(div().h(px(6.0)))
+                            .child(
+                                GlassSliderRow::new(
+                                    "slider_pattern_opacity",
+                                    opacity_label,
+                                    (cfg.background_pattern_opacity * 100.0).round(),
+                                    5.0,
+                                    100.0,
+                                    1.0,
+                                    "%",
+                                    p,
+                                )
+                                .on_change({
+                                    let on_action = on_action.clone();
+                                    move |pct, window, cx| {
+                                        on_action(
+                                            SettingsAction::SetBackgroundPatternOpacity(pct / 100.0),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }),
+                            )
+                            .child(div().h(px(4.0)))
+                            .child(
+                                GlassSliderRow::new(
+                                    "slider_pattern_grid_size",
+                                    "Grid Size",
+                                    cfg.background_pattern_grid_size.round(),
+                                    MIN_GLASS_PATTERN_GRID_SIZE,
+                                    MAX_GLASS_PATTERN_GRID_SIZE,
+                                    1.0,
+                                    " px",
+                                    p,
+                                )
+                                .on_change({
+                                    let on_action = on_action.clone();
+                                    move |sz, window, cx| {
+                                        on_action(
+                                            SettingsAction::SetBackgroundPatternGridSize(sz),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }),
+                            )
+                    })
                     .child(div().h(px(10.0)))
                     .child({
                         let picker = GlassColorPicker::new(
