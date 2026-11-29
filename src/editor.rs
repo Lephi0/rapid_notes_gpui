@@ -1,8 +1,13 @@
 use crate::config::ScrollModifier;
+use crate::format_panel::{
+    compute_selection_panel_pos, FormatPanelAction, SELECTION_PANEL_HEIGHT, SELECTION_PANEL_WIDTH,
+};
 use crate::markdown::{
-    build_markdown_lines, find_checklist_boxes, handle_double_space_sublist, handle_smart_enter,
-    indent_lines, is_list_or_checklist_line, outdent_lines, toggle_checklist_at_cursor,
-    toggle_checklist_box_at_byte, wrap_selection, ChecklistBoxSpan,
+    build_markdown_lines, detect_selection_formats, find_checklist_boxes,
+    handle_double_space_sublist, handle_smart_enter, indent_lines, is_list_or_checklist_line,
+    outdent_lines, toggle_block_format, toggle_checklist_at_cursor, toggle_checklist_box_at_byte,
+    toggle_inline_format, wrap_selection, BlockFormat, ChecklistBoxSpan, InlineFormat,
+    SelectionFormatState,
 };
 use crate::math::{evaluate_note_math, LineMathResult};
 use gpui::{
@@ -326,6 +331,12 @@ fn move_lines_in_text(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelectionOverlayInfo {
+    pub window_pos: (f32, f32),
+    pub format_state: SelectionFormatState,
+}
+
 #[derive(Clone)]
 struct ChecklistOverlay {
     span: ChecklistBoxSpan,
@@ -446,8 +457,7 @@ impl MarkdownEditor {
             self.selection_reversed = false;
             self.scroll_offset_y = 0.0;
         } else {
-            let len = self.content.len();
-            self.selected_range = self.selected_range.start.min(len)..self.selected_range.end.min(len);
+            self.selected_range = self.clamp_range_to_char_boundaries(self.selected_range.clone());
         }
         self.marked_range = None;
         self.undo_stack.clear();
@@ -482,6 +492,10 @@ impl MarkdownEditor {
         window.focus(&self.focus_handle, cx);
     }
 
+    pub fn is_selecting(&self) -> bool {
+        self.is_selecting
+    }
+
     pub fn toggle_checklist_at_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.push_undo();
         let cursor_char = self.byte_to_char(self.cursor_offset());
@@ -496,16 +510,77 @@ impl MarkdownEditor {
     }
 
     pub fn wrap_selection(&mut self, delim: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match delim {
+            "**" => self.apply_inline_format(InlineFormat::Bold, window, cx),
+            "*" => self.apply_inline_format(InlineFormat::Italic, window, cx),
+            "~~" => self.apply_inline_format(InlineFormat::Strikethrough, window, cx),
+            "`" => self.apply_inline_format(InlineFormat::InlineCode, window, cx),
+            _ => {
+                self.push_undo();
+                let a = self.byte_to_char(self.selected_range.start);
+                let b = self.byte_to_char(self.selected_range.end);
+                let (na, nb) = wrap_selection(&mut self.content, a, b, delim, delim);
+                self.mark_content_changed();
+                let ba = self.char_to_byte(na);
+                let bb = self.char_to_byte(nb);
+                self.selected_range = ba..bb;
+                self.selection_reversed = false;
+                self.preferred_x = None;
+                (self.on_change)(&self.content, window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn apply_inline_format(
+        &mut self,
+        format: InlineFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.push_undo();
-        let a = self.byte_to_char(self.selected_range.start);
-        let b = self.byte_to_char(self.selected_range.end);
-        let (na, nb) = wrap_selection(&mut self.content, a, b, delim, delim);
+        let next_range = toggle_inline_format(&mut self.content, self.selected_range.clone(), format);
+        self.finish_format_edit(next_range, window, cx);
+    }
+
+    pub fn apply_block_format(
+        &mut self,
+        format: BlockFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_undo();
+        let next_range = toggle_block_format(&mut self.content, self.selected_range.clone(), format);
+        self.finish_format_edit(next_range, window, cx);
+    }
+
+    pub fn apply_format_panel_action(
+        &mut self,
+        action: FormatPanelAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            FormatPanelAction::Inline(fmt) => self.apply_inline_format(fmt, window, cx),
+            FormatPanelAction::Block(fmt) => self.apply_block_format(fmt, window, cx),
+        }
+    }
+
+    fn finish_format_edit(
+        &mut self,
+        next_range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.mark_content_changed();
-        let ba = self.char_to_byte(na);
-        let bb = self.char_to_byte(nb);
-        self.selected_range = ba..bb;
+        self.selected_range = self.clamp_range_to_char_boundaries(next_range);
         self.selection_reversed = false;
+        self.marked_range = None;
         self.preferred_x = None;
+        self.ensure_cursor_visible();
+        window.focus(&self.focus_handle, cx);
+        window.notify_text_input_changed(&self.focus_handle);
+        window.notify_text_selection_changed(&self.focus_handle);
         (self.on_change)(&self.content, window, cx);
         cx.notify();
     }
@@ -550,8 +625,7 @@ impl MarkdownEditor {
                 .push((self.content.clone(), self.selected_range.clone()));
             self.content = prev;
             self.mark_content_changed();
-            let len = self.content.len();
-            self.selected_range = range.start.min(len)..range.end.min(len);
+            self.selected_range = self.clamp_range_to_char_boundaries(range);
             self.selection_reversed = false;
             self.marked_range = None;
             (self.on_change)(&self.content, window, cx);
@@ -565,8 +639,7 @@ impl MarkdownEditor {
                 .push((self.content.clone(), self.selected_range.clone()));
             self.content = next;
             self.mark_content_changed();
-            let len = self.content.len();
-            self.selected_range = range.start.min(len)..range.end.min(len);
+            self.selected_range = self.clamp_range_to_char_boundaries(range);
             self.selection_reversed = false;
             self.marked_range = None;
             (self.on_change)(&self.content, window, cx);
@@ -582,7 +655,8 @@ impl MarkdownEditor {
     }
 
     fn byte_to_char(&self, byte_idx: usize) -> usize {
-        self.content[..byte_idx.min(self.content.len())].chars().count()
+        let clamped = self.clamp_to_char_boundary(byte_idx);
+        self.content[..clamped].chars().count()
     }
 
     fn cursor_offset(&self) -> usize {
@@ -640,6 +714,14 @@ impl MarkdownEditor {
         clamp_byte_to_char_boundary(&self.content, offset)
     }
 
+    fn clamp_range_to_char_boundaries(&self, range: Range<usize>) -> Range<usize> {
+        let lo = range.start.min(range.end);
+        let hi = range.start.max(range.end);
+        let start = self.clamp_to_char_boundary(lo);
+        let end = self.clamp_to_char_boundary(hi).max(start);
+        start..end
+    }
+
     fn previous_boundary(&self, offset: usize) -> usize {
         self.content
             .grapheme_indices(true)
@@ -656,7 +738,8 @@ impl MarkdownEditor {
     }
 
     fn previous_word_boundary(&self, offset: usize) -> usize {
-        let before = &self.content[..offset.min(self.content.len())];
+        let clamped = self.clamp_to_char_boundary(offset);
+        let before = &self.content[..clamped];
         let mut seen_word = false;
         for (idx, ch) in before.char_indices().rev() {
             let is_word = ch.is_alphanumeric() || ch == '_';
@@ -671,7 +754,7 @@ impl MarkdownEditor {
     }
 
     fn next_word_boundary(&self, offset: usize) -> usize {
-        let start = offset.min(self.content.len());
+        let start = self.clamp_to_char_boundary(offset);
         let after = &self.content[start..];
         let mut seen_word = false;
         for (rel_idx, ch) in after.char_indices() {
@@ -869,9 +952,13 @@ impl MarkdownEditor {
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let was_selecting = self.is_selecting;
         self.is_selecting = false;
         self.selection_mode = SelectionMode::Char;
+        if was_selecting && !self.selected_range.is_empty() {
+            cx.notify();
+        }
     }
 
     fn on_mouse_move(
@@ -974,18 +1061,20 @@ impl MarkdownEditor {
                     return;
                 }
                 "c" => {
-                    if !self.selected_range.is_empty() {
+                    let range = self.clamp_range_to_char_boundaries(self.selected_range.clone());
+                    if !range.is_empty() {
                         cx.write_to_clipboard(ClipboardItem::new_string(
-                            self.content[self.selected_range.clone()].to_string(),
+                            self.content[range].to_string(),
                         ));
                     }
                     cx.stop_propagation();
                     return;
                 }
                 "x" => {
-                    if !self.selected_range.is_empty() {
+                    let range = self.clamp_range_to_char_boundaries(self.selected_range.clone());
+                    if !range.is_empty() {
                         cx.write_to_clipboard(ClipboardItem::new_string(
-                            self.content[self.selected_range.clone()].to_string(),
+                            self.content[range].to_string(),
                         ));
                         self.replace_text_in_range(None, "", window, cx);
                     }
@@ -994,7 +1083,7 @@ impl MarkdownEditor {
                 }
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        let clean = text.replace("\r\n", "\n");
+                        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
                         self.replace_text_in_range(None, &clean, window, cx);
                     }
                     cx.stop_propagation();
@@ -1159,7 +1248,7 @@ impl MarkdownEditor {
                 }
                 "tab" if !shift => {
                     if self.inline_math && self.selected_range.is_empty() {
-                        let byte_pos = self.cursor_offset();
+                        let byte_pos = self.clamp_to_char_boundary(self.cursor_offset());
                         let line_idx = self.content[..byte_pos].matches('\n').count();
                         let (line_start, line_end) = self.line_bounds_at(byte_pos);
                         let line_trim = self.content[line_start..line_end].trim_end();
@@ -1186,8 +1275,8 @@ impl MarkdownEditor {
                         }
                     }
 
-                    let is_multiline = !self.selected_range.is_empty()
-                        && self.content[self.selected_range.clone()].contains('\n');
+                    let sel = self.clamp_range_to_char_boundaries(self.selected_range.clone());
+                    let is_multiline = !sel.is_empty() && self.content[sel].contains('\n');
                     let (line_start, line_end) = self.line_bounds_at(self.cursor_offset());
                     let on_list_line =
                         is_list_or_checklist_line(&self.content[line_start..line_end]);
@@ -1222,6 +1311,111 @@ impl MarkdownEditor {
         (self.on_change)(&self.content, window, cx);
         cx.notify();
     }
+
+    fn selection_visual_bounds(&self, cache: &EditorLayoutCache) -> Option<(f32, f32, f32, f32)> {
+        if self.selected_range.is_empty() || cache.key.content_version != self.content_version {
+            return None;
+        }
+        let view_w = f32::from(self.last_bounds.size.width);
+        let view_h = f32::from(self.last_bounds.size.height);
+        if view_w <= 0.0 || view_h <= 0.0 {
+            return None;
+        }
+
+        let sel = self.clamp_range_to_char_boundaries(self.selected_range.clone());
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut top_y = f32::INFINITY;
+        let mut bottom_y = f32::NEG_INFINITY;
+        let mut found = false;
+
+        for line in &cache.lines {
+            let rel_y = line.y_top - self.scroll_offset_y;
+            if rel_y + line.height < 0.0 || rel_y > view_h {
+                continue;
+            }
+            let lh = f32::from(line.line_height);
+            if sel.end <= line.byte_start || sel.start >= line.byte_end {
+                if sel.start <= line.byte_start && sel.end > line.byte_end {
+                    found = true;
+                    min_x = min_x.min(0.0);
+                    max_x = max_x.max(8.0);
+                    top_y = top_y.min(rel_y);
+                    bottom_y = bottom_y.max(rel_y + lh);
+                }
+                continue;
+            }
+
+            let line_len = line.byte_end.saturating_sub(line.byte_start);
+            let ls = sel.start.saturating_sub(line.byte_start).min(line_len);
+            let le = sel.end.saturating_sub(line.byte_start).min(line_len);
+            if let Some(ref w) = line.wrapped {
+                let p0 = w
+                    .position_for_index(ls, line.line_height)
+                    .unwrap_or_else(|| point(px(0.0), px(0.0)));
+                let p1 = w
+                    .position_for_index(le, line.line_height)
+                    .unwrap_or_else(|| point(w.width(), px(0.0)));
+                let y0 = f32::from(p0.y);
+                let y1 = f32::from(p1.y);
+                found = true;
+                if (y0 - y1).abs() < 1.0 {
+                    let x0 = f32::from(p0.x);
+                    let x1 = f32::from(p1.x).max(x0 + 4.0);
+                    min_x = min_x.min(x0);
+                    max_x = max_x.max(x1);
+                    top_y = top_y.min(rel_y + y0);
+                    bottom_y = bottom_y.max(rel_y + y0 + lh);
+                } else {
+                    let wrap_right = f32::from(w.width()).max(f32::from(p0.x) + 8.0);
+                    min_x = min_x.min(0.0);
+                    max_x = max_x.max(wrap_right).max(f32::from(p1.x).max(4.0));
+                    top_y = top_y.min(rel_y + y0);
+                    bottom_y = bottom_y.max(rel_y + y1 + lh);
+                }
+            }
+        }
+
+        if found {
+            Some((min_x, max_x, top_y, bottom_y))
+        } else {
+            None
+        }
+    }
+
+    /// Returns main-window logical coordinates and active formatting state for the floating
+    /// selection toolbar when text/rows are selected and the editor is focused.
+    pub fn selection_overlay_info(&self, window: &Window) -> Option<SelectionOverlayInfo> {
+        if !self.focus_handle.is_focused(window)
+            || self.selected_range.is_empty()
+            || self.is_selecting
+        {
+            return None;
+        }
+        let cache = self.layout_cache.as_ref()?;
+        let (min_x, max_x, top_y, bottom_y) = self.selection_visual_bounds(cache)?;
+        let view_w = f32::from(self.last_bounds.size.width);
+        let view_h = f32::from(self.last_bounds.size.height);
+        let local_pos = compute_selection_panel_pos(
+            min_x,
+            max_x,
+            top_y,
+            bottom_y,
+            view_w,
+            view_h,
+            SELECTION_PANEL_WIDTH,
+            SELECTION_PANEL_HEIGHT,
+        );
+        let window_pos = (
+            f32::from(self.last_bounds.left()) + local_pos.0,
+            f32::from(self.last_bounds.top()) + local_pos.1,
+        );
+        let format_state = detect_selection_formats(&self.content, self.selected_range.clone());
+        Some(SelectionOverlayInfo {
+            window_pos,
+            format_state,
+        })
+    }
 }
 
 impl Focusable for MarkdownEditor {
@@ -1238,7 +1432,7 @@ impl EntityInputHandler for MarkdownEditor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let range = self.range_from_utf16(&range_utf16);
+        let range = self.clamp_range_to_char_boundaries(self.range_from_utf16(&range_utf16));
         actual_range.replace(self.range_to_utf16(&range));
         Some(self.content[range].to_string())
     }
@@ -1261,7 +1455,7 @@ impl EntityInputHandler for MarkdownEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.selected_range = self.range_from_utf16(&range_utf16);
+        self.selected_range = self.clamp_range_to_char_boundaries(self.range_from_utf16(&range_utf16));
         self.selection_reversed = false;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
@@ -1299,13 +1493,15 @@ impl EntityInputHandler for MarkdownEditor {
         cx: &mut Context<Self>,
     ) {
         self.push_undo();
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or_else(|| self.marked_range.clone())
-            .unwrap_or_else(|| self.selected_range.clone());
+        let range = self.clamp_range_to_char_boundaries(
+            range_utf16
+                .as_ref()
+                .map(|r| self.range_from_utf16(r))
+                .or_else(|| self.marked_range.clone())
+                .unwrap_or_else(|| self.selected_range.clone()),
+        );
 
-        let clean = new_text.replace("\r\n", "\n");
+        let clean = new_text.replace("\r\n", "\n").replace('\r', "\n");
         let check_double_space = range_utf16.is_none()
             && self.marked_range.is_none()
             && self.selected_range.is_empty()
@@ -1339,13 +1535,15 @@ impl EntityInputHandler for MarkdownEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or_else(|| self.marked_range.clone())
-            .unwrap_or_else(|| self.selected_range.clone());
+        let range = self.clamp_range_to_char_boundaries(
+            range_utf16
+                .as_ref()
+                .map(|r| self.range_from_utf16(r))
+                .or_else(|| self.marked_range.clone())
+                .unwrap_or_else(|| self.selected_range.clone()),
+        );
 
-        let clean = new_text.replace("\r\n", "\n");
+        let clean = new_text.replace("\r\n", "\n").replace('\r', "\n");
         self.content =
             self.content[0..range.start].to_owned() + &clean + &self.content[range.end..];
         self.mark_content_changed();
@@ -1354,9 +1552,10 @@ impl EntityInputHandler for MarkdownEditor {
         let inserted_len_utf16 = clean.encode_utf16().count();
         self.selected_range = new_selected_range_utf16
             .map(|sel| {
-                self.range_from_utf16(
-                    &(insertion_start_utf16 + sel.start.min(inserted_len_utf16)
-                        ..insertion_start_utf16 + sel.end.min(inserted_len_utf16)),
+                let lo = sel.start.min(sel.end).min(inserted_len_utf16);
+                let hi = sel.start.max(sel.end).min(inserted_len_utf16);
+                self.clamp_range_to_char_boundaries(
+                    self.range_from_utf16(&(insertion_start_utf16 + lo..insertion_start_utf16 + hi)),
                 )
             })
             .unwrap_or_else(|| range.start + clean.len()..range.start + clean.len());
@@ -1373,7 +1572,7 @@ impl EntityInputHandler for MarkdownEditor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let range = self.range_from_utf16(&range_utf16);
+        let range = self.clamp_range_to_char_boundaries(self.range_from_utf16(&range_utf16));
         let (p0, lh) = self.position_for_byte(range.start)?;
         let (p1, _) = self.position_for_byte(range.end)?;
         let _ = bounds;
@@ -1618,7 +1817,9 @@ impl Element for MarkdownEditorElement {
                 .as_ref()
                 .filter(|c| c.key == desired_key)
                 .cloned();
-            let has_overlays = !ed.cached_checklists.is_empty() || !ed.cached_math.is_empty();
+            let has_overlays = !ed.cached_checklists.is_empty()
+                || !ed.cached_math.is_empty()
+                || (!ed.selected_range.is_empty() && !ed.is_selecting);
             (
                 p,
                 ed.selected_range.clone(),
@@ -2198,5 +2399,30 @@ mod tests {
         assert_eq!(multi, "aaa\nbbb\nccc");
         assert!(mrev2);
         assert_eq!(&multi[rm2], "aaa\nbbb");
+    }
+
+    #[test]
+    fn test_utf8_boundary_clamping_and_multibyte_editing() {
+        let sample = "• check—such\n“quote” 🚀";
+        let em_pos = sample.find('—').unwrap();
+        // Mid-character byte offsets inside '—' (3 bytes) and '🚀' (4 bytes) clamp cleanly.
+        assert_eq!(clamp_byte_to_char_boundary(sample, em_pos + 1), em_pos);
+        assert_eq!(clamp_byte_to_char_boundary(sample, em_pos + 2), em_pos);
+        let rocket_pos = sample.find('🚀').unwrap();
+        assert_eq!(clamp_byte_to_char_boundary(sample, rocket_pos + 3), rocket_pos);
+        assert_eq!(clamp_byte_to_char_boundary(sample, sample.len() + 50), sample.len());
+
+        // word_range_at and line_range_at handle mid-UTF-8 byte offsets without panicking.
+        assert_eq!(&sample[word_range_at(sample, 1)], "•");
+        assert_eq!(&sample[word_range_at(sample, em_pos + 1)], "check");
+        assert_eq!(&sample[line_range_at(sample, em_pos + 2)], "• check—such");
+        assert_eq!(&sample[line_range_at(sample, rocket_pos + 2)], "“quote” 🚀");
+
+        // move_lines_in_text handles em-dashes and bullets cleanly.
+        let mut doc = sample.to_string();
+        let (moved_range, _) = move_lines_in_text(&mut doc, em_pos + 1..em_pos + 2, false, 1).unwrap();
+        assert_eq!(doc, "“quote” 🚀\n• check—such");
+        assert!(doc.is_char_boundary(moved_range.start));
+        assert!(doc.is_char_boundary(moved_range.end));
     }
 }

@@ -115,7 +115,7 @@ impl NoteStore {
                         let modified_epoch = file_modified_epoch(&path);
                         loaded.push(Note {
                             filename: filename.to_string(),
-                            content: content.replace("\r\n", "\n"),
+                            content: content.replace("\r\n", "\n").replace('\r', "\n"),
                             modified_epoch,
                             dirty: false,
                         });

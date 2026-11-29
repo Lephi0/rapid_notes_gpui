@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
 pub use gpui_glass_ui::{
-    GlassBackgroundPattern, GlassTintPreset, DEFAULT_EDITOR_FONT,
+    GlassBackgroundPattern, GlassStyle, GlassTintPreset, DEFAULT_EDITOR_FONT,
     DEFAULT_GLASS_PATTERN_GRID_SIZE, DEFAULT_GLASS_PATTERN_OPACITY, MAX_GLASS_PATTERN_GRID_SIZE,
     MAX_GLASS_PATTERN_OPACITY, MIN_GLASS_PATTERN_GRID_SIZE, MIN_GLASS_PATTERN_OPACITY,
 };
@@ -219,12 +220,64 @@ impl OpenMonitor {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoteThemeOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glass_tint_color: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glass_tint_opacity: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_pattern: Option<GlassBackgroundPattern>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_pattern_opacity: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_pattern_grid_size: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor_font: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor_font_size: Option<f32>,
+}
+
+impl NoteThemeOverride {
+    pub fn is_empty(&self) -> bool {
+        self.glass_tint_color.is_none()
+            && self.glass_tint_opacity.is_none()
+            && self.background_pattern.is_none()
+            && self.background_pattern_opacity.is_none()
+            && self.background_pattern_grid_size.is_none()
+            && self.editor_font.is_none()
+            && self.editor_font_size.is_none()
+    }
+
+    pub fn clamp_values(&mut self) {
+        if let Some(ref mut op) = self.glass_tint_opacity {
+            *op = op.clamp(0.05, 1.0);
+        }
+        if let Some(ref mut op) = self.background_pattern_opacity {
+            *op = op.clamp(MIN_GLASS_PATTERN_OPACITY, MAX_GLASS_PATTERN_OPACITY);
+        }
+        if let Some(ref mut sz) = self.background_pattern_grid_size {
+            *sz = sz.clamp(MIN_GLASS_PATTERN_GRID_SIZE, MAX_GLASS_PATTERN_GRID_SIZE);
+        }
+        if let Some(ref mut font_sz) = self.editor_font_size {
+            *font_sz = font_sz.clamp(10.0, 32.0);
+        }
+        if let Some(ref font) = self.editor_font {
+            if font.trim().is_empty() {
+                self.editor_font = None;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub window_pos: Option<[f32; 2]>,
     pub window_size: [f32; 2],
     pub settings_window_pos: Option<[f32; 2]>,
+    pub note_appearance_window_pos: Option<[f32; 2]>,
     pub open_monitor: OpenMonitor,
     pub always_on_top: bool,
     pub start_hidden: bool,
@@ -244,6 +297,8 @@ pub struct AppConfig {
     pub notes_dir: Option<String>,
     pub note_order: Vec<String>,
     pub active_note_file: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub note_themes: BTreeMap<String, NoteThemeOverride>,
     pub keybinds: Keybinds,
 }
 
@@ -253,6 +308,7 @@ impl Default for AppConfig {
             window_pos: None,
             window_size: [580.0, 440.0],
             settings_window_pos: None,
+            note_appearance_window_pos: None,
             open_monitor: OpenMonitor::MainMonitor,
             always_on_top: false,
             start_hidden: false,
@@ -272,6 +328,7 @@ impl Default for AppConfig {
             notes_dir: None,
             note_order: Vec::new(),
             active_note_file: None,
+            note_themes: BTreeMap::new(),
             keybinds: Keybinds::default(),
         }
     }
@@ -319,6 +376,85 @@ impl AppConfig {
         if self.editor_font.trim().is_empty() {
             self.editor_font = DEFAULT_EDITOR_FONT.to_string();
         }
+        self.note_themes.retain(|_, ov| {
+            ov.clamp_values();
+            !ov.is_empty()
+        });
+    }
+
+    pub fn note_theme(&self, filename: &str) -> Option<&NoteThemeOverride> {
+        self.note_themes.get(filename)
+    }
+
+    pub fn note_theme_mut(&mut self, filename: &str) -> &mut NoteThemeOverride {
+        self.note_themes.entry(filename.to_string()).or_default()
+    }
+
+    pub fn prune_empty_note_theme(&mut self, filename: &str) {
+        if self.note_themes.get(filename).is_some_and(NoteThemeOverride::is_empty) {
+            self.note_themes.remove(filename);
+        }
+    }
+
+    pub fn global_glass_style(&self, windows_is_light: bool) -> GlassStyle {
+        GlassStyle::new(
+            self.glass_tint_preset,
+            self.glass_tint_opacity,
+            windows_is_light,
+        )
+        .with_custom_tint_rgb(self.glass_tint_color)
+        .with_pattern(self.background_pattern)
+        .with_pattern_opacity(self.background_pattern_opacity)
+        .with_pattern_grid_size(self.background_pattern_grid_size)
+    }
+
+    pub fn effective_glass_style_for_note(
+        &self,
+        filename: Option<&str>,
+        windows_is_light: bool,
+    ) -> GlassStyle {
+        let ov = filename.and_then(|name| self.note_theme(name));
+        let tint_color = ov
+            .and_then(|o| o.glass_tint_color)
+            .or(self.glass_tint_color);
+        let tint_opacity = ov
+            .and_then(|o| o.glass_tint_opacity)
+            .unwrap_or(self.glass_tint_opacity);
+        let pattern = ov
+            .and_then(|o| o.background_pattern)
+            .unwrap_or(self.background_pattern);
+        let pattern_opacity = ov
+            .and_then(|o| o.background_pattern_opacity)
+            .unwrap_or(self.background_pattern_opacity);
+        let pattern_grid_size = ov
+            .and_then(|o| o.background_pattern_grid_size)
+            .unwrap_or(self.background_pattern_grid_size);
+
+        GlassStyle::new(
+            self.glass_tint_preset,
+            tint_opacity,
+            windows_is_light,
+        )
+        .with_custom_tint_rgb(tint_color)
+        .with_pattern(pattern)
+        .with_pattern_opacity(pattern_opacity)
+        .with_pattern_grid_size(pattern_grid_size)
+    }
+
+    pub fn effective_editor_font_for_note(&self, filename: Option<&str>) -> &str {
+        filename
+            .and_then(|name| self.note_theme(name))
+            .and_then(|o| o.editor_font.as_deref())
+            .filter(|f| !f.trim().is_empty())
+            .unwrap_or(&self.editor_font)
+    }
+
+    pub fn effective_editor_font_size_for_note(&self, filename: Option<&str>) -> f32 {
+        filename
+            .and_then(|name| self.note_theme(name))
+            .and_then(|o| o.editor_font_size)
+            .unwrap_or(self.editor_font_size)
+            .clamp(10.0, 32.0)
     }
 
     pub fn load() -> Self {
@@ -419,5 +555,71 @@ mod tests {
             legacy_partial.background_pattern_grid_size,
             DEFAULT_GLASS_PATTERN_GRID_SIZE
         );
+    }
+
+    #[test]
+    fn test_note_theme_overrides_inherit_clamp_and_prune() {
+        let mut cfg = AppConfig::default();
+        cfg.glass_tint_preset = GlassTintPreset::Dark;
+        cfg.glass_tint_color = Some([10, 20, 30]);
+        cfg.glass_tint_opacity = 0.56;
+        cfg.background_pattern = GlassBackgroundPattern::Dotted;
+        cfg.background_pattern_opacity = 0.45;
+        cfg.background_pattern_grid_size = 24.0;
+        cfg.editor_font = "Courier New".to_string();
+        cfg.editor_font_size = 15.0;
+
+        // Without overrides, note inherits global values
+        let eff_default = cfg.effective_glass_style_for_note(Some("note-1.md"), false);
+        assert_eq!(eff_default.tint_rgb(), [10, 20, 30]);
+        assert_eq!(eff_default.opacity, 0.56);
+        assert_eq!(eff_default.pattern, GlassBackgroundPattern::Dotted);
+        assert_eq!(eff_default.pattern_opacity, 0.45);
+        assert_eq!(eff_default.pattern_grid_size, 24.0);
+        assert_eq!(cfg.effective_editor_font_for_note(Some("note-1.md")), "Courier New");
+        assert_eq!(cfg.effective_editor_font_size_for_note(Some("note-1.md")), 15.0);
+
+        // Partial override overrides only specified fields and clamps bounds
+        {
+            let ov = cfg.note_theme_mut("note-1.md");
+            ov.glass_tint_color = Some([245, 240, 230]);
+            ov.glass_tint_opacity = Some(2.0);
+            ov.background_pattern = Some(GlassBackgroundPattern::Squared);
+            ov.background_pattern_opacity = Some(3.0);
+            ov.background_pattern_grid_size = Some(2.0);
+            ov.editor_font = Some("Georgia".to_string());
+            ov.editor_font_size = Some(80.0);
+        }
+        cfg.note_themes.insert("empty.md".to_string(), NoteThemeOverride::default());
+        cfg.clamp_values();
+
+        assert!(!cfg.note_themes.contains_key("empty.md"));
+        let eff_ov = cfg.effective_glass_style_for_note(Some("note-1.md"), false);
+        assert_eq!(eff_ov.tint_rgb(), [245, 240, 230]);
+        assert_eq!(eff_ov.opacity, 1.0);
+        assert!(eff_ov.is_light());
+        assert_eq!(eff_ov.pattern, GlassBackgroundPattern::Squared);
+        assert_eq!(eff_ov.pattern_opacity, MAX_GLASS_PATTERN_OPACITY);
+        assert_eq!(eff_ov.pattern_grid_size, MIN_GLASS_PATTERN_GRID_SIZE);
+        assert_eq!(cfg.effective_editor_font_for_note(Some("note-1.md")), "Georgia");
+        assert_eq!(cfg.effective_editor_font_size_for_note(Some("note-1.md")), 32.0);
+
+        // Other notes remain unaffected
+        let eff_other = cfg.effective_glass_style_for_note(Some("note-2.md"), false);
+        assert_eq!(eff_other.tint_rgb(), [10, 20, 30]);
+        assert_eq!(eff_other.opacity, 0.56);
+        assert_eq!(eff_other.pattern, GlassBackgroundPattern::Dotted);
+
+        // Roundtrip serialization preserves per-note overrides
+        let json = serde_json::to_string(&cfg).expect("serialize config with note_themes");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize note_themes");
+        assert_eq!(parsed.note_themes, cfg.note_themes);
+
+        // Pruning after clearing overrides removes the entry
+        if let Some(ov) = cfg.note_themes.get_mut("note-1.md") {
+            *ov = NoteThemeOverride::default();
+        }
+        cfg.prune_empty_note_theme("note-1.md");
+        assert!(!cfg.note_themes.contains_key("note-1.md"));
     }
 }

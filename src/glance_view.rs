@@ -14,6 +14,7 @@ use std::rc::Rc;
 pub enum GlanceAction {
     SelectCard(usize),
     CreateNewNote,
+    OpenNoteAppearance(usize),
     CopyNote(usize),
     DeleteNote(usize),
     Dismiss,
@@ -109,6 +110,7 @@ pub fn render_glance_card_surface(
                     .into_any_element()
             };
 
+            let on_appear = on_action.clone();
             let on_copy = on_action.clone();
             let on_del = on_action.clone();
 
@@ -141,6 +143,23 @@ pub fn render_glance_card_surface(
                                     .flex()
                                     .items_center()
                                     .gap(px(4.0))
+                                    .child(
+                                        GlassIconButton::new(
+                                            SharedString::from(format!("g_appear_{note_idx}")),
+                                            GlassIconKind::Layers,
+                                            p,
+                                        )
+                                        .size(28.0)
+                                        .icon_size(14.0)
+                                        .tooltip("Note Appearance")
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            on_appear(
+                                                GlanceAction::OpenNoteAppearance(note_idx),
+                                                cx,
+                                            );
+                                        }),
+                                    )
                                     .child(
                                         GlassIconButton::new(
                                             SharedString::from(format!("g_copy_{note_idx}")),

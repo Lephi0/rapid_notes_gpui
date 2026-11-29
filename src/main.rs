@@ -2,39 +2,45 @@
 
 mod config;
 mod editor;
+mod format_panel;
 mod glance_view;
 mod keybinds;
 mod markdown;
 mod math;
 mod notes;
+mod overlay_windows;
 mod settings_view;
 mod tray;
 
-use config::{AppConfig, OpenMonitor};
+use config::{AppConfig, NoteThemeOverride, OpenMonitor};
 use editor::MarkdownEditor;
 use glance_view::{
     render_glance_card_surface, GlanceAction, GlanceBackdropView, GlanceCardKind, GlanceCardState,
     GlanceCardWindowView,
 };
+use format_panel::{SELECTION_PANEL_HEIGHT, SELECTION_PANEL_WIDTH};
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
     Focusable, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Point, QuitMode, Render,
-    ScrollDelta, ScrollEvent, SharedString, Styled, WeakEntity, Window,
-    WindowControlArea, WindowHandle, div, point, prelude::FluentBuilder as _, px, size,
+    RenderImage, ScrollDelta, ScrollEvent, SharedString, Styled, WeakEntity, Window,
+    WindowControlArea, WindowHandle, canvas, div, point, prelude::FluentBuilder as _, px, size,
 };
 use gpui_glass_ui::{
-    batch_move_windows_px, configure_tray_only_window, extract_hwnd, flush_dwm, focus_window,
-    get_cursor_monitor_work_area_px, get_foreground_hwnd, get_monitor_full_rect_for_hwnd,
-    get_monitor_work_area_for_hwnd, get_primary_monitor_work_area_px, get_window_pos_px,
-    glass_surface_container, glass_window_options, hide_window, is_pos_on_any_monitor,
-    is_window_foreground, is_windows_light_theme, position_window_px_no_activate,
-    prepare_window_cloaked_at_px, register_glass_fonts, resize_window_px,
-    resolve_window_pos_in_work_area, set_window_always_on_top, set_window_border_color,
-    set_window_cloaked, set_window_pos_px_checked, show_window_at_px, show_window_to_front,
+    batch_move_windows_px, capture_blurred_region_image, configure_no_activate_overlay_window,
+    configure_tray_only_window, extract_hwnd, flush_dwm, focus_window,
+    get_cursor_monitor_work_area_px, get_cursor_pos_px, get_foreground_hwnd,
+    get_monitor_full_rect_for_hwnd, get_monitor_work_area_for_hwnd,
+    get_primary_monitor_work_area_px, get_window_pos_px, get_window_rect_px,
+    glass_overlay_window_options, glass_surface_container, glass_window_options, hide_window,
+    is_pos_on_any_monitor, is_window_foreground, is_windows_light_theme,
+    position_window_px_no_activate, prepare_window_cloaked_at_px, register_glass_fonts,
+    resize_window_px, resolve_window_pos_in_work_area, rgba_u8, set_window_always_on_top,
+    set_window_border_color, set_window_cloaked, set_window_pos_px_checked,
+    show_overlay_window_px_no_activate, show_window_at_px, show_window_to_front,
     stack_windows_z_order, sync_window_blur, trim_process_working_set, ui_font,
-    unregister_raw_keyboard_input, wake_cloaked_window, with_alpha, BackgroundMode, GlassButton,
-    GlassCard, GlassIconButton, GlassIconKind, GlassPaginationDots, GlassStyle, GlassTextInput,
+    unregister_raw_keyboard_input, wake_cloaked_window, BackgroundMode, GlassBackgroundPattern,
+    GlassButton, GlassIconButton, GlassIconKind, GlassPaginationDots, GlassStyle, GlassTextInput,
     GlassTintPreset, GlassToastPill, GlassWindowBackdrop,
 };
 use keybinds::{
@@ -43,8 +49,11 @@ use keybinds::{
 };
 use markdown::{build_markdown_lines, StyledMarkdownLine};
 use notes::{format_relative_time, word_and_char_count, NoteStore};
+use overlay_windows::{FormatPanelOverlayState, FormatPanelOverlayView};
 use settings_view::{
-    RecordingTarget, SettingsAction, SettingsSharedState, SettingsTab, SettingsWindowView,
+    NoteAppearanceAction, NoteAppearanceSharedState, NoteAppearanceWindowView, RecordingTarget,
+    SettingsAction, SettingsSharedState, SettingsTab, SettingsWindowView,
+    NOTE_APPEARANCE_WINDOW_HEIGHT, NOTE_APPEARANCE_WINDOW_TITLE, NOTE_APPEARANCE_WINDOW_WIDTH,
     OPTIONS_WINDOW_HEIGHT, OPTIONS_WINDOW_TITLE, OPTIONS_WINDOW_WIDTH,
 };
 use std::collections::VecDeque;
@@ -57,6 +66,8 @@ use std::time::{Duration, Instant};
 use tray::{TrayAction, TrayController};
 
 const APP_WINDOW_TITLE: &str = "Rapid Notes (GPUI)";
+const NOTE_CONTENT_PADDING: f32 = 16.0;
+const CHROME_HOVER_TRIGGER: f32 = NOTE_CONTENT_PADDING;
 const TOP_BAR_HEIGHT: f32 = 44.0;
 const BOTTOM_BAR_HEIGHT: f32 = 42.0;
 const TOP_BAR_BUTTON_SIZE: f32 = 32.0;
@@ -115,6 +126,18 @@ struct GlanceBackdropWindowEntry {
     hwnd: Option<isize>,
     warmup_frames: u8,
     cloaked: bool,
+}
+
+struct NativeOverlayEntry<V: 'static> {
+    handle: WindowHandle<V>,
+    entity: WeakEntity<V>,
+    hwnd: Option<isize>,
+    visible: bool,
+    cloaked: bool,
+    warmup_frames: u8,
+    last_rect_px: Option<([i32; 2], [i32; 2])>,
+    synced_is_light: bool,
+    synced_always_on_top: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -262,11 +285,10 @@ fn compute_grid_card_motion(
 #[derive(Clone, PartialEq, Eq)]
 struct GridPreviewCacheKey {
     notes_version: u64,
-    font_family: String,
-    font_size_bits: u32,
+    theme_version: u64,
     markdown_highlighting: bool,
-    is_light: bool,
-    max_lines: usize,
+    windows_is_light: bool,
+    card_h_bits: u32,
 }
 
 struct CachedGridNotePreview {
@@ -303,6 +325,11 @@ fn main() {
             let resolved_font = register_glass_fonts(cx, &config.editor_font);
             let mut config = config;
             config.editor_font = resolved_font;
+            for ov in config.note_themes.values_mut() {
+                if let Some(ref mut font) = ov.editor_font {
+                    *font = register_glass_fonts(cx, font);
+                }
+            }
 
             let initial_size = size(px(config.window_size[0]), px(config.window_size[1]));
             let options = glass_window_options(APP_WINDOW_TITLE, initial_size, false);
@@ -354,6 +381,7 @@ struct RapidNotesApp {
     grid_hovered_idx: Option<usize>,
     grid_keyboard_nav: bool,
     notes_version: u64,
+    theme_version: u64,
     grid_preview_cache_key: Option<GridPreviewCacheKey>,
     grid_preview_cache: Vec<CachedGridNotePreview>,
     glance_main_card_idx: usize,
@@ -384,18 +412,30 @@ struct RapidNotesApp {
     toast: Option<(String, Instant)>,
     top_hovered: bool,
     bottom_hovered: bool,
+    top_overlay_backdrop: Option<ChromeOverlayBackdrop>,
+    bottom_overlay_backdrop: Option<ChromeOverlayBackdrop>,
+    stale_overlay_backdrops: Vec<Arc<RenderImage>>,
+    format_overlay: Option<NativeOverlayEntry<FormatPanelOverlayView>>,
+    overlays_sync_scheduled: bool,
 
     // Resize grip state
     resizing_drag: bool,
     resize_start_cursor: Point<gpui::Pixels>,
     resize_start_size: [f32; 2],
 
-    // Secondary Settings window
+    // Secondary Settings & Note Appearance windows
     settings_window: Option<(
         WindowHandle<SettingsWindowView>,
         WeakEntity<SettingsWindowView>,
         Option<isize>,
     )>,
+    note_appearance_window: Option<(
+        WindowHandle<NoteAppearanceWindowView>,
+        WeakEntity<NoteAppearanceWindowView>,
+        Option<isize>,
+        String,
+    )>,
+    last_deleted_theme: Option<(String, NoteThemeOverride)>,
     active_settings_tab: SettingsTab,
     recording_target: Option<RecordingTarget>,
     global_hotkey_feedback: Option<(String, bool)>,
@@ -455,16 +495,14 @@ impl RapidNotesApp {
             ))
         };
 
-        let glass_style = GlassStyle::new(
-            config.glass_tint_preset,
-            config.glass_tint_opacity,
-            windows_is_light,
-        )
-        .with_custom_tint_rgb(config.glass_tint_color)
-        .with_pattern(config.background_pattern)
-        .with_pattern_opacity(config.background_pattern_opacity)
-        .with_pattern_grid_size(config.background_pattern_grid_size);
+        let active_filename = notes.active_filename();
+        let glass_style =
+            config.effective_glass_style_for_note(active_filename.as_deref(), windows_is_light);
         let palette = glass_style.palette();
+        let active_font = config
+            .effective_editor_font_for_note(active_filename.as_deref())
+            .to_string();
+        let active_font_size = config.effective_editor_font_size_for_note(active_filename.as_deref());
 
         let initial_content = notes
             .active_note()
@@ -478,8 +516,8 @@ impl RapidNotesApp {
             MarkdownEditor::new(
                 initial_content,
                 palette,
-                config.editor_font.clone(),
-                config.editor_font_size,
+                active_font,
+                active_font_size,
                 config.markdown_highlighting,
                 config.inline_math,
                 config.keybinds.scroll_switch_modifier,
@@ -553,6 +591,7 @@ impl RapidNotesApp {
             grid_hovered_idx: None,
             grid_keyboard_nav: false,
             notes_version: 0,
+            theme_version: 0,
             grid_preview_cache_key: None,
             grid_preview_cache: Vec::new(),
             glance_main_card_idx: 0,
@@ -581,10 +620,17 @@ impl RapidNotesApp {
             toast: None,
             top_hovered: false,
             bottom_hovered: false,
+            top_overlay_backdrop: None,
+            bottom_overlay_backdrop: None,
+            stale_overlay_backdrops: Vec::new(),
+            format_overlay: None,
+            overlays_sync_scheduled: false,
             resizing_drag: false,
             resize_start_cursor: point(px(0.0), px(0.0)),
             resize_start_size: editor_size,
             settings_window: None,
+            note_appearance_window: None,
+            last_deleted_theme: None,
             active_settings_tab: SettingsTab::default(),
             recording_target: None,
             global_hotkey_feedback,
@@ -610,13 +656,18 @@ impl RapidNotesApp {
             window.focus(&ed_fh, cx);
         }
 
+        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+
         // Background event-driven loop: sleeps with 0% CPU when hidden until woken by hotkey/tray,
         // and runs periodic focus/save/animation ticks only when active.
         let view = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| loop {
                 let sleep_mode = view.update(cx, |app, _| {
-                    if app.has_pending_glance_work() || app.glance_finalize_frames > 0 {
+                    if app.has_pending_glance_work()
+                        || app.glance_finalize_frames > 0
+                        || app.has_overlay_warmup()
+                    {
                         Some(Duration::from_millis(8))
                     } else if app.uncloak_frames_remaining > 0
                         || app.startup_frames < 5
@@ -629,11 +680,14 @@ impl RapidNotesApp {
                         Some(Duration::from_millis(16))
                     } else if app.can_prewarm_glance_pool() {
                         Some(GLANCE_PREWARM_INTERVAL)
+                    } else if app.top_hovered || app.bottom_hovered {
+                        Some(Duration::from_millis(60))
                     } else if !app.window_hidden
                         || app.notes_dirty_since.is_some()
                         || app.pos_dirty_since.is_some()
                         || app.nav_flash_until.is_some()
                         || app.settings_window.is_some()
+                        || app.note_appearance_window.is_some()
                     {
                         Some(Duration::from_millis(120))
                     } else {
@@ -685,8 +739,18 @@ impl RapidNotesApp {
                     .is_some_and(|b| b.warmup_frames > 0))
     }
 
+    fn has_overlay_warmup(&self) -> bool {
+        self.format_overlay
+            .as_ref()
+            .is_some_and(|o| o.visible && o.warmup_frames > 0)
+    }
+
     fn owns_hwnd(&self, raw: isize) -> bool {
         self.hwnd == Some(raw)
+            || self
+                .format_overlay
+                .as_ref()
+                .is_some_and(|o| o.hwnd == Some(raw))
             || self
                 .glance_backdrop_window
                 .as_ref()
@@ -697,6 +761,10 @@ impl RapidNotesApp {
                 .settings_window
                 .as_ref()
                 .is_some_and(|(_, _, s)| *s == Some(raw))
+            || self
+                .note_appearance_window
+                .as_ref()
+                .is_some_and(|(_, _, s, _)| *s == Some(raw))
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -704,6 +772,8 @@ impl RapidNotesApp {
         if self.handle_os_events(window, cx) {
             return;
         }
+        self.poll_chrome_hover_from_cursor(window, cx);
+        self.step_overlay_warmups();
 
         let just_cloaked = std::mem::take(&mut self.cloak_started_this_frame);
         if self.uncloak_frames_remaining > 0 {
@@ -844,6 +914,7 @@ impl RapidNotesApp {
             || self.slide_started_at.is_some()
             || self.has_pending_glance_work()
             || self.glance_finalize_frames > 0
+            || self.has_overlay_warmup()
             || self.toast.is_some()
             || self.nav_flash_until.is_some()
             || just_cloaked
@@ -879,23 +950,44 @@ impl RapidNotesApp {
         }
     }
 
+    fn global_glass_style(&self) -> GlassStyle {
+        self.config.global_glass_style(self.windows_is_light)
+    }
+
+    fn glass_style_for_note_file(&self, filename: Option<&str>) -> GlassStyle {
+        self.config
+            .effective_glass_style_for_note(filename, self.windows_is_light)
+    }
+
+    fn glass_style_for_card_idx(&self, card_idx: usize) -> GlassStyle {
+        let filename = self
+            .notes
+            .notes
+            .get(card_idx)
+            .map(|n| n.filename.as_str());
+        self.glass_style_for_note_file(filename)
+    }
+
     fn current_glass_style(&self) -> GlassStyle {
-        GlassStyle::new(
-            self.config.glass_tint_preset,
-            self.config.glass_tint_opacity,
-            self.windows_is_light,
+        let active = self.notes.active_filename();
+        self.glass_style_for_note_file(active.as_deref())
+    }
+
+    fn active_editor_font_and_size(&self) -> (String, f32) {
+        let active = self.notes.active_filename();
+        (
+            self.config
+                .effective_editor_font_for_note(active.as_deref())
+                .to_string(),
+            self.config
+                .effective_editor_font_size_for_note(active.as_deref()),
         )
-        .with_custom_tint_rgb(self.config.glass_tint_color)
-        .with_pattern(self.config.background_pattern)
-        .with_pattern_opacity(self.config.background_pattern_opacity)
-        .with_pattern_grid_size(self.config.background_pattern_grid_size)
     }
 
     fn sync_child_styles(&mut self, cx: &mut Context<Self>) {
         let style = self.current_glass_style();
         let palette = style.palette();
-        let font_family = self.config.editor_font.clone();
-        let font_size = self.config.editor_font_size;
+        let (font_family, font_size) = self.active_editor_font_and_size();
         let hl = self.config.markdown_highlighting;
         let math = self.config.inline_math;
         let scroll_mod = self.config.keybinds.scroll_switch_modifier;
@@ -923,13 +1015,48 @@ impl RapidNotesApp {
         if self.config.glass_tint_preset == GlassTintPreset::System {
             self.windows_is_light = is_windows_light_theme();
         }
-        let is_light = self.current_glass_style().is_light();
+        let main_is_light = if self.view_mode == ViewMode::Grid {
+            self.glass_style_for_card_idx(self.glance_main_card_idx)
+                .is_light()
+        } else {
+            self.current_glass_style().is_light()
+        };
         self.backdrop
-            .sync(self.hwnd, BackgroundMode::FrostedGlass, is_light);
+            .sync(self.hwnd, BackgroundMode::FrostedGlass, main_is_light);
         if self.view_mode == ViewMode::Grid {
-            for card in &mut self.glance_card_windows {
-                sync_window_blur(card.hwnd, BackgroundMode::FrostedGlass, is_light);
-                card.synced_is_light = is_light;
+            let mut card_lights = Vec::with_capacity(self.glance_card_windows.len());
+            for card in &self.glance_card_windows {
+                let card_is_light = self
+                    .notes
+                    .notes
+                    .get(card.card_idx)
+                    .map(|n| {
+                        self.config
+                            .effective_glass_style_for_note(
+                                Some(n.filename.as_str()),
+                                self.windows_is_light,
+                            )
+                            .is_light()
+                    })
+                    .unwrap_or_else(|| self.global_glass_style().is_light());
+                card_lights.push(card_is_light);
+            }
+            for (card, card_is_light) in self.glance_card_windows.iter_mut().zip(card_lights) {
+                sync_window_blur(card.hwnd, BackgroundMode::FrostedGlass, card_is_light);
+                card.synced_is_light = card_is_light;
+            }
+        }
+    }
+
+    fn sync_after_active_note_changed(&mut self, cx: &mut Context<Self>) {
+        self.ensure_dwm_synced();
+        self.sync_child_styles(cx);
+        if self.view_mode == ViewMode::Editor
+            && let Some(active_name) = self.notes.active_filename()
+        {
+            if let Some((_, _, _, ref mut target_name)) = self.note_appearance_window {
+                *target_name = active_name;
+                self.sync_note_appearance_window(cx);
             }
         }
     }
@@ -996,33 +1123,49 @@ impl RapidNotesApp {
         ]
     }
 
-    fn build_glance_card_state(&self, card_idx: usize, style: &GlassStyle) -> GlanceCardState {
+    fn build_glance_card_state(&self, card_idx: usize) -> GlanceCardState {
         let is_closing = matches!(self.grid_anim_phase, GridAnimPhase::Closing { .. });
         let is_hovered = !is_closing && self.grid_hovered_idx == Some(card_idx);
         let is_kb_selected =
             !is_closing && self.grid_keyboard_nav && card_idx == self.grid_selected_idx;
-        let kind = if card_idx < self.notes.notes.len() {
+        let card_style = self.glass_style_for_card_idx(card_idx);
+        let (card_font, card_font_size, kind) = if card_idx < self.notes.notes.len() {
             let note = &self.notes.notes[card_idx];
             let cached = self.grid_preview_cache.get(card_idx);
-            GlanceCardKind::Note {
-                note_idx: card_idx,
-                rel_time: format_relative_time(note.modified_epoch),
-                is_active: card_idx == self.notes.active_idx,
-                is_empty: cached.map_or_else(|| note.content.trim().is_empty(), |c| c.is_empty),
-                words: cached.map_or(0, |c| c.words),
-                chars: cached.map_or(0, |c| c.chars),
-                lines: cached.map_or_else(Vec::new, |c| c.lines.clone()),
-            }
+            let font = self
+                .config
+                .effective_editor_font_for_note(Some(&note.filename))
+                .to_string();
+            let font_size = self
+                .config
+                .effective_editor_font_size_for_note(Some(&note.filename));
+            (
+                font,
+                font_size,
+                GlanceCardKind::Note {
+                    note_idx: card_idx,
+                    rel_time: format_relative_time(note.modified_epoch),
+                    is_active: card_idx == self.notes.active_idx,
+                    is_empty: cached.map_or_else(|| note.content.trim().is_empty(), |c| c.is_empty),
+                    words: cached.map_or(0, |c| c.words),
+                    chars: cached.map_or(0, |c| c.chars),
+                    lines: cached.map_or_else(Vec::new, |c| c.lines.clone()),
+                },
+            )
         } else {
-            GlanceCardKind::NewNote
+            (
+                self.config.editor_font.clone(),
+                self.config.editor_font_size,
+                GlanceCardKind::NewNote,
+            )
         };
 
         GlanceCardState {
             card_idx,
             kind,
-            glass_style: *style,
-            editor_font: self.config.editor_font.clone(),
-            editor_font_size: self.config.editor_font_size,
+            glass_style: card_style,
+            editor_font: card_font,
+            editor_font_size: card_font_size,
             is_kb_selected,
             is_hovered,
         }
@@ -1068,6 +1211,7 @@ impl RapidNotesApp {
             && self.slide_started_at.is_none()
             && !self.resizing_drag
             && self.settings_window.is_none()
+            && self.note_appearance_window.is_none()
             && !self.glance_prewarm_ready
     }
 
@@ -1106,10 +1250,9 @@ impl RapidNotesApp {
             self.destroy_glance_pool(cx);
         }
 
-        let style = self.current_glass_style();
-        let max_lines =
-            ((layout.card_h / (self.config.editor_font_size * 1.2)).ceil() as usize).clamp(12, 80);
-        self.ensure_grid_preview_cache(&style.palette(), max_lines);
+        let style = self.global_glass_style();
+        self.glance_card_size_logical = [layout.card_w, layout.card_h];
+        self.ensure_grid_preview_cache();
 
         let scroll_y = layout.initial_scroll_y_for(self.notes.active_idx, work_h_l);
         let desired_pool = (0..total_cards)
@@ -1132,7 +1275,7 @@ impl RapidNotesApp {
 
         let is_light = style.is_light();
         let always_on_top = self.config.always_on_top;
-        let placeholder_state = self.build_glance_card_state(0, &style);
+        let placeholder_state = self.build_glance_card_state(total_cards.saturating_sub(1));
         let main_entity = cx.entity().clone();
         let main_win = window.window_handle();
         let opts = glass_window_options(
@@ -1291,17 +1434,16 @@ impl RapidNotesApp {
         &mut self,
         card_idx: usize,
         initial_pos_px: [i32; 2],
-        style: &GlassStyle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.glance_card_windows.iter().any(|c| c.card_idx == card_idx) {
             return false;
         }
-        let state = self.build_glance_card_state(card_idx, style);
+        let state = self.build_glance_card_state(card_idx);
         let [card_w, card_h] = self.glance_card_size_logical;
         let size_px = self.glance_card_size_px;
-        let is_light = style.is_light();
+        let is_light = state.glass_style.is_light();
 
         if self.glance_pool_card_size_px == Some(size_px)
             && let Some(mut pooled) = self.glance_pooled_windows.pop()
@@ -1389,7 +1531,7 @@ impl RapidNotesApp {
 
     fn sync_glance_backdrop_scrollbar(&self, layout: &GridLayout, work_h_l: f32, cx: &mut App) {
         if let Some(ref b) = self.glance_backdrop_window {
-            let is_light = self.current_glass_style().is_light();
+            let is_light = self.global_glass_style().is_light();
             let show_sb = layout.max_scroll_y > 0.0
                 && !matches!(self.grid_anim_phase, GridAnimPhase::Closing { .. });
             let ratio = if layout.max_scroll_y > 0.0 {
@@ -1408,14 +1550,20 @@ impl RapidNotesApp {
     }
 
     fn sync_all_glance_window_states(&mut self, cx: &mut Context<Self>) {
-        let style = self.current_glass_style();
-        let max_lines = ((self.glance_card_size_logical[1] / (self.config.editor_font_size * 1.2))
-            .ceil() as usize)
-            .clamp(12, 80);
-        self.ensure_grid_preview_cache(&style.palette(), max_lines);
+        self.ensure_grid_preview_cache();
 
-        for entry in &self.glance_card_windows {
-            let state = self.build_glance_card_state(entry.card_idx, &style);
+        let card_indices: Vec<usize> = self.glance_card_windows.iter().map(|e| e.card_idx).collect();
+        let states: Vec<GlanceCardState> = card_indices
+            .into_iter()
+            .map(|idx| self.build_glance_card_state(idx))
+            .collect();
+
+        for (entry, state) in self.glance_card_windows.iter_mut().zip(states) {
+            let card_is_light = state.glass_style.is_light();
+            if entry.synced_is_light != card_is_light {
+                sync_window_blur(entry.hwnd, BackgroundMode::FrostedGlass, card_is_light);
+                entry.synced_is_light = card_is_light;
+            }
             let ent = entry.entity.clone();
             cx.defer(move |cx| {
                 let _ = ent.update(cx, |view, cx| {
@@ -1443,12 +1591,19 @@ impl RapidNotesApp {
 
     fn sync_glance_card_border_colors(&self) {
         let highlight = self.current_glance_highlight_idx();
-        let accent_rgb = self.current_glass_style().palette().accent_rgb();
+        let main_accent = self
+            .glass_style_for_card_idx(self.glance_main_card_idx)
+            .palette()
+            .accent_rgb();
         set_window_border_color(
             self.hwnd,
-            (highlight == Some(self.glance_main_card_idx)).then_some(accent_rgb),
+            (highlight == Some(self.glance_main_card_idx)).then_some(main_accent),
         );
         for card in &self.glance_card_windows {
+            let accent_rgb = self
+                .glass_style_for_card_idx(card.card_idx)
+                .palette()
+                .accent_rgb();
             set_window_border_color(
                 card.hwnd,
                 (highlight == Some(card.card_idx)).then_some(accent_rgb),
@@ -1460,22 +1615,29 @@ impl RapidNotesApp {
         if indices.is_empty() {
             return;
         }
-        let style = self.current_glass_style();
-        let max_lines = ((self.glance_card_size_logical[1] / (self.config.editor_font_size * 1.2))
-            .ceil() as usize)
-            .clamp(12, 80);
-        self.ensure_grid_preview_cache(&style.palette(), max_lines);
+        self.ensure_grid_preview_cache();
 
-        for entry in &self.glance_card_windows {
-            if indices.contains(&entry.card_idx) {
-                let state = self.build_glance_card_state(entry.card_idx, &style);
-                let ent = entry.entity.clone();
-                cx.defer(move |cx| {
-                    let _ = ent.update(cx, |view, cx| {
-                        view.sync_state(state, cx);
-                    });
-                });
+        let matched: Vec<(usize, GlanceCardState)> = self
+            .glance_card_windows
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| indices.contains(&entry.card_idx))
+            .map(|(i, entry)| (i, self.build_glance_card_state(entry.card_idx)))
+            .collect();
+
+        for (i, state) in matched {
+            let entry = &mut self.glance_card_windows[i];
+            let card_is_light = state.glass_style.is_light();
+            if entry.synced_is_light != card_is_light {
+                sync_window_blur(entry.hwnd, BackgroundMode::FrostedGlass, card_is_light);
+                entry.synced_is_light = card_is_light;
             }
+            let ent = entry.entity.clone();
+            cx.defer(move |cx| {
+                let _ = ent.update(cx, |view, cx| {
+                    view.sync_state(state, cx);
+                });
+            });
         }
     }
 
@@ -1492,7 +1654,13 @@ impl RapidNotesApp {
         // Higher card_idx (lower rows) above upper rows so downward DWM shadows fall behind lower rows.
         cards.sort_by(|a, b| b.0.cmp(&a.0));
 
-        let mut ordered = Vec::with_capacity(cards.len() + 1);
+        let mut ordered = Vec::with_capacity(cards.len() + 3);
+        if let Some((_, _, Some(h), _)) = self.note_appearance_window {
+            ordered.push(h);
+        }
+        if let Some((_, _, Some(h))) = self.settings_window {
+            ordered.push(h);
+        }
         if let Some(top_idx) = top_card_idx
             && let Some((_, h)) = cards.iter().find(|&&(idx, _)| idx == top_idx)
         {
@@ -1542,7 +1710,6 @@ impl RapidNotesApp {
         let card_h_px = self.glance_card_size_px[1];
 
         if matches!(self.grid_anim_phase, GridAnimPhase::Idle) {
-            let style = self.current_glass_style();
             let mut spawned_any = false;
             for card_idx in 0..total_cards {
                 if card_idx == self.glance_main_card_idx
@@ -1559,7 +1726,7 @@ impl RapidNotesApp {
                 let on_screen = y_px + card_h_px > work_top && y_px < work_bottom;
                 if on_screen {
                     let x_px = work_left + (target_canvas[0] * ppp).round() as i32;
-                    let _ = self.spawn_glance_card_window(card_idx, [x_px, y_px], &style, window, cx);
+                    let _ = self.spawn_glance_card_window(card_idx, [x_px, y_px], window, cx);
                     spawned_any = true;
                 }
             }
@@ -1675,11 +1842,15 @@ impl RapidNotesApp {
         }
 
         self.destroy_glance_pool(cx);
+        self.hide_all_editor_overlays();
         self.startup_hide_after_warmup = false;
         self.uncloak_frames_remaining = 0;
         self.cloak_started_this_frame = false;
         self.pending_cloak_rect_px = None;
         self.window_hidden = true;
+        self.top_hovered = false;
+        self.bottom_hovered = false;
+        self.clear_all_chrome_overlay_backdrops();
         self.had_focus_since_show = false;
         self.foreground_at_summon = None;
         self.focus_retry_remaining = 0;
@@ -1788,6 +1959,10 @@ impl RapidNotesApp {
             }
             return;
         }
+        self.top_hovered = false;
+        self.bottom_hovered = false;
+        self.clear_all_chrome_overlay_backdrops();
+        self.hide_all_editor_overlays();
         self.close_glance_backdrop_window(cx);
         for mut entry in self.glance_card_windows.drain(..) {
             set_window_border_color(entry.hwnd, None);
@@ -1855,10 +2030,7 @@ impl RapidNotesApp {
         self.search_input.update(cx, |i, cx| i.set_text("", cx));
         self.pos_dirty_since = None;
 
-        let style = self.current_glass_style();
-        let max_lines =
-            ((layout.card_h / (self.config.editor_font_size * 1.2)).ceil() as usize).clamp(12, 80);
-        self.ensure_grid_preview_cache(&style.palette(), max_lines);
+        self.ensure_grid_preview_cache();
 
         let mut created_new = false;
         for card_idx in 0..total_cards {
@@ -1867,7 +2039,7 @@ impl RapidNotesApp {
             }
             let target_y = layout.card_target_pos(card_idx)[1] - self.grid_scroll_y;
             if target_y + layout.card_h > 0.0 && target_y < work_h_l {
-                created_new |= self.spawn_glance_card_window(card_idx, origin_px, &style, window, cx);
+                created_new |= self.spawn_glance_card_window(card_idx, origin_px, window, cx);
             }
         }
         self.glance_warmup_frames = if created_new { 2 } else { 1 };
@@ -1913,7 +2085,6 @@ impl RapidNotesApp {
         let total_cards = self.notes.notes.len() + 1;
         let anchor_idx = anchor_card_idx.min(total_cards - 1);
         if anchor_idx != self.glance_main_card_idx {
-            let style = self.current_glass_style();
             let [work_w_l, work_h_l] = self.glance_work_logical_size();
             let layout =
                 GridLayout::compute(work_w_l, work_h_l, self.editor_logical_size(), total_cards);
@@ -1924,7 +2095,7 @@ impl RapidNotesApp {
                 self.glance_work_rect_px[1]
                     + ((target_canvas[1] - self.grid_scroll_y) * ppp).round() as i32,
             ];
-            let _ = self.spawn_glance_card_window(anchor_idx, pos_px, &style, window, cx);
+            let _ = self.spawn_glance_card_window(anchor_idx, pos_px, window, cx);
             if let Some(entry) = self
                 .glance_card_windows
                 .iter_mut()
@@ -1970,10 +2141,14 @@ impl RapidNotesApp {
                     self.editor.update(cx, |ed, cx| {
                         ed.set_content(text, true, cx);
                     });
+                    self.sync_after_active_note_changed(cx);
                 }
             }
             GridCloseAction::CreateNewNote => {
                 self.notes.create_note();
+                if let Some(name) = self.notes.active_filename() {
+                    self.config.note_themes.remove(&name);
+                }
                 self.notes_version = self.notes_version.wrapping_add(1);
                 self.sync_config_note_metadata();
                 let _ = self.config.save();
@@ -1985,6 +2160,7 @@ impl RapidNotesApp {
                 self.editor.update(cx, |ed, cx| {
                     ed.set_content(text, true, cx);
                 });
+                self.sync_after_active_note_changed(cx);
                 self.show_toast("New note created");
             }
         }
@@ -2155,6 +2331,10 @@ impl RapidNotesApp {
         if let Some(ref b) = self.glance_backdrop_window {
             set_window_always_on_top(b.hwnd, enabled);
         }
+        if let Some(ref mut ov) = self.format_overlay {
+            set_window_always_on_top(ov.hwnd, enabled);
+            ov.synced_always_on_top = enabled;
+        }
         self.backdrop.invalidate();
         self.ensure_dwm_synced();
         self.tray_controller.sync_always_on_top(enabled);
@@ -2202,12 +2382,322 @@ impl RapidNotesApp {
         SettingsSharedState {
             config: self.config.clone(),
             active_notes_dir: self.notes.notes_dir.to_string_lossy().to_string(),
-            glass_style: self.current_glass_style(),
+            glass_style: self
+                .global_glass_style()
+                .with_pattern(GlassBackgroundPattern::None),
             global_hotkey_feedback: self.global_hotkey_feedback.clone(),
             in_app_keybind_feedback: self.in_app_keybind_feedback.clone(),
             active_tab: self.active_settings_tab,
             recording_target: self.recording_target,
         }
+    }
+
+    fn make_note_appearance_shared_state(&self, filename: &str) -> NoteAppearanceSharedState {
+        let note_label = self
+            .notes
+            .notes
+            .iter()
+            .position(|n| n.filename == filename)
+            .map(|i| format!("Note {}", i + 1))
+            .unwrap_or_else(|| filename.to_string());
+        let note_override = self
+            .config
+            .note_theme(filename)
+            .cloned()
+            .unwrap_or_default();
+        let window_glass_style = self
+            .global_glass_style()
+            .with_pattern(GlassBackgroundPattern::None);
+        let effective_glass_style = self.glass_style_for_note_file(Some(filename));
+        let effective_font = self
+            .config
+            .effective_editor_font_for_note(Some(filename))
+            .to_string();
+        let effective_font_size = self
+            .config
+            .effective_editor_font_size_for_note(Some(filename));
+        NoteAppearanceSharedState {
+            note_label,
+            note_override,
+            window_glass_style,
+            effective_glass_style,
+            effective_font,
+            effective_font_size,
+        }
+    }
+
+    fn sync_note_appearance_window(&mut self, cx: &mut App) {
+        let Some((handle, entity, s_hwnd, target_filename)) = &self.note_appearance_window else {
+            return;
+        };
+        if !self.notes.notes.iter().any(|n| n.filename == *target_filename) {
+            let handle = *handle;
+            self.note_appearance_window = None;
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, win, _| win.remove_window());
+            });
+            return;
+        }
+        let shared = self.make_note_appearance_shared_state(target_filename);
+        let is_light = shared.window_glass_style.is_light();
+        gpui_glass_ui::sync_window_blur(*s_hwnd, BackgroundMode::FrostedGlass, is_light);
+        let entity = entity.clone();
+        cx.defer(move |cx| {
+            let _ = entity.update(cx, |view, cx| {
+                view.sync_from_state(shared, cx);
+            });
+        });
+    }
+
+    fn open_note_appearance_window_for_active(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(filename) = self.notes.active_filename() {
+            self.open_note_appearance_window(filename, window, cx);
+        }
+    }
+
+    fn open_note_appearance_window(
+        &mut self,
+        filename: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, _, opt_hwnd, ref mut existing_file)) = self.note_appearance_window {
+            let changed = *existing_file != filename;
+            if changed {
+                *existing_file = filename;
+                self.sync_note_appearance_window(cx);
+            }
+            if let Some(h) = opt_hwnd {
+                gpui_glass_ui::bring_hwnd_to_front(Some(h));
+            }
+            cx.notify();
+            return;
+        }
+
+        let ppp = window.scale_factor().max(1.0);
+        let work_rect = get_monitor_work_area_for_hwnd(self.hwnd, self.last_observed_pos_px);
+        let work_h_logical = ((work_rect[3] - work_rect[1]) as f32 / ppp).max(400.0);
+        let logical_h = NOTE_APPEARANCE_WINDOW_HEIGHT
+            .min((work_h_logical - 32.0).max(400.0))
+            .round();
+        let size_px = [
+            (NOTE_APPEARANCE_WINDOW_WIDTH * ppp).round() as i32,
+            (logical_h * ppp).round() as i32,
+        ];
+        let saved_px = self
+            .config
+            .note_appearance_window_pos
+            .map(|[x, y]| [x.round() as i32, y.round() as i32]);
+        let pos_px = resolve_window_pos_in_work_area(saved_px, size_px, work_rect);
+
+        let shared = self.make_note_appearance_shared_state(&filename);
+        let is_light = shared.window_glass_style.is_light();
+        let main_entity = cx.entity().clone();
+        let main_window_handle = window.window_handle();
+
+        let opts = glass_window_options(
+            NOTE_APPEARANCE_WINDOW_TITLE,
+            size(px(NOTE_APPEARANCE_WINDOW_WIDTH), px(logical_h)),
+            false,
+        );
+
+        let mut created_hwnd = None;
+        let mut created_entity = None;
+        if let Ok(handle) = cx.open_window(opts, |win, cx| {
+            let s_hwnd = extract_hwnd(win);
+            created_hwnd = s_hwnd;
+            configure_tray_only_window(s_hwnd);
+            set_window_always_on_top(s_hwnd, true);
+            gpui_glass_ui::sync_window_blur(s_hwnd, BackgroundMode::FrostedGlass, is_light);
+            prepare_window_cloaked_at_px(s_hwnd, pos_px, size_px, true);
+            flush_dwm();
+            set_window_cloaked(s_hwnd, false);
+
+            let main_entity = main_entity.clone();
+            let main_win = main_window_handle;
+            let view = cx.new(|cx| {
+                NoteAppearanceWindowView::new(
+                    shared,
+                    s_hwnd,
+                    move |action, _win, cx| {
+                        let _ = main_win.update(cx, |_, main_window, cx| {
+                            main_entity.update(cx, |app, cx| {
+                                app.handle_note_appearance_action(action, main_window, cx);
+                            });
+                        });
+                    },
+                    cx,
+                )
+            });
+            created_entity = Some(view.downgrade());
+            view
+        }) {
+            if let Some(appear_entity) = created_entity {
+                self.note_appearance_window = Some((handle, appear_entity, created_hwnd, filename));
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_note_appearance_action(
+        &mut self,
+        action: NoteAppearanceAction,
+        _main_window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let NoteAppearanceAction::WindowClosed(pos_px) = action {
+            if let Some(p) = pos_px {
+                self.config.note_appearance_window_pos = Some([p[0] as f32, p[1] as f32]);
+            }
+            self.note_appearance_window = None;
+            self.shown_at = Instant::now();
+            self.had_focus_since_show = false;
+            if !self.window_hidden && self.view_mode == ViewMode::Editor {
+                show_window_to_front(self.hwnd, self.config.always_on_top);
+            }
+            self.pending_trim_frames = 3;
+            let _ = self.config.save();
+            cx.notify();
+            return;
+        }
+
+        let Some(target_filename) = self
+            .note_appearance_window
+            .as_ref()
+            .map(|(_, _, _, name)| name.clone())
+        else {
+            return;
+        };
+
+        let mut trim_frames = false;
+        match action {
+            NoteAppearanceAction::SetBackgroundPattern(pattern) => {
+                self.config.note_theme_mut(&target_filename).background_pattern = Some(pattern);
+                trim_frames = true;
+            }
+            NoteAppearanceAction::SetBackgroundPatternOpacity(op) => {
+                let prev = self
+                    .glass_style_for_note_file(Some(&target_filename))
+                    .pattern_opacity;
+                let clamped = op.clamp(
+                    config::MIN_GLASS_PATTERN_OPACITY,
+                    config::MAX_GLASS_PATTERN_OPACITY,
+                );
+                if (clamped - prev).abs() < 1e-4
+                    && self
+                        .config
+                        .note_theme(&target_filename)
+                        .and_then(|o| o.background_pattern_opacity)
+                        .is_some()
+                {
+                    return;
+                }
+                self.config
+                    .note_theme_mut(&target_filename)
+                    .background_pattern_opacity = Some(clamped);
+            }
+            NoteAppearanceAction::SetBackgroundPatternGridSize(sz) => {
+                let prev = self
+                    .glass_style_for_note_file(Some(&target_filename))
+                    .pattern_grid_size;
+                let clamped = sz.clamp(
+                    config::MIN_GLASS_PATTERN_GRID_SIZE,
+                    config::MAX_GLASS_PATTERN_GRID_SIZE,
+                );
+                if (clamped - prev).abs() < 1e-4
+                    && self
+                        .config
+                        .note_theme(&target_filename)
+                        .and_then(|o| o.background_pattern_grid_size)
+                        .is_some()
+                {
+                    return;
+                }
+                self.config
+                    .note_theme_mut(&target_filename)
+                    .background_pattern_grid_size = Some(clamped);
+                trim_frames = true;
+            }
+            NoteAppearanceAction::ResetBackgroundTexture => {
+                if let Some(ov) = self.config.note_themes.get_mut(&target_filename) {
+                    ov.background_pattern = None;
+                    ov.background_pattern_opacity = None;
+                    ov.background_pattern_grid_size = None;
+                }
+                self.config.prune_empty_note_theme(&target_filename);
+                trim_frames = true;
+            }
+            NoteAppearanceAction::SetTintColor(color) => {
+                self.config.note_theme_mut(&target_filename).glass_tint_color = color;
+                self.config.prune_empty_note_theme(&target_filename);
+            }
+            NoteAppearanceAction::SetTintOpacity(op) => {
+                match op {
+                    Some(val) => {
+                        let prev = self
+                            .glass_style_for_note_file(Some(&target_filename))
+                            .opacity;
+                        let clamped = val.clamp(0.05, 1.0);
+                        if (clamped - prev).abs() < 1e-4
+                            && self
+                                .config
+                                .note_theme(&target_filename)
+                                .and_then(|o| o.glass_tint_opacity)
+                                .is_some()
+                        {
+                            return;
+                        }
+                        self.config.note_theme_mut(&target_filename).glass_tint_opacity =
+                            Some(clamped);
+                    }
+                    None => {
+                        if let Some(ov) = self.config.note_themes.get_mut(&target_filename) {
+                            ov.glass_tint_opacity = None;
+                        }
+                        self.config.prune_empty_note_theme(&target_filename);
+                    }
+                }
+            }
+            NoteAppearanceAction::SetFont(font_name) => {
+                let resolved = register_glass_fonts(cx, &font_name);
+                self.config.note_theme_mut(&target_filename).editor_font = Some(resolved);
+            }
+            NoteAppearanceAction::SetFontSize(sz) => {
+                self.config.note_theme_mut(&target_filename).editor_font_size =
+                    Some(sz.clamp(10.0, 32.0));
+            }
+            NoteAppearanceAction::ResetTypography => {
+                if let Some(ov) = self.config.note_themes.get_mut(&target_filename) {
+                    ov.editor_font = None;
+                    ov.editor_font_size = None;
+                }
+                self.config.prune_empty_note_theme(&target_filename);
+            }
+            NoteAppearanceAction::ResetAll => {
+                self.config.note_themes.remove(&target_filename);
+                trim_frames = true;
+            }
+            NoteAppearanceAction::WindowClosed(_) => unreachable!(),
+        }
+
+        self.config.clamp_values();
+        self.theme_version = self.theme_version.wrapping_add(1);
+        let _ = self.config.save();
+        self.ensure_dwm_synced();
+        if self.view_mode == ViewMode::Grid {
+            self.sync_glance_card_border_colors();
+        }
+        self.sync_child_styles(cx);
+        self.destroy_glance_pool(cx);
+        if trim_frames {
+            self.pending_trim_frames = 3;
+        }
+        self.sync_note_appearance_window(cx);
+        cx.notify();
     }
 
     fn sync_settings_window(&self, cx: &mut App) {
@@ -2232,10 +2722,12 @@ impl RapidNotesApp {
 
         let ppp = window.scale_factor().max(1.0);
         let work_rect = get_monitor_work_area_for_hwnd(self.hwnd, self.last_observed_pos_px);
+        let work_w_logical = ((work_rect[2] - work_rect[0]) as f32 / ppp).max(520.0);
         let work_h_logical = ((work_rect[3] - work_rect[1]) as f32 / ppp).max(400.0);
+        let logical_w = OPTIONS_WINDOW_WIDTH.min((work_w_logical - 32.0).max(520.0)).round();
         let logical_h = OPTIONS_WINDOW_HEIGHT.min((work_h_logical - 32.0).max(400.0)).round();
         let size_px = [
-            (OPTIONS_WINDOW_WIDTH * ppp).round() as i32,
+            (logical_w * ppp).round() as i32,
             (logical_h * ppp).round() as i32,
         ];
         let saved_px = self
@@ -2251,7 +2743,7 @@ impl RapidNotesApp {
 
         let opts = glass_window_options(
             OPTIONS_WINDOW_TITLE,
-            size(px(OPTIONS_WINDOW_WIDTH), px(logical_h)),
+            size(px(logical_w), px(logical_h)),
             false,
         );
 
@@ -2302,59 +2794,63 @@ impl RapidNotesApp {
             SettingsAction::FontChanged(font_name) => {
                 let resolved = register_glass_fonts(cx, &font_name);
                 self.config.editor_font = resolved;
+                self.theme_version = self.theme_version.wrapping_add(1);
                 let _ = self.config.save();
                 self.sync_child_styles(cx);
             }
             SettingsAction::FontSizeChanged(sz) => {
                 self.config.editor_font_size = sz;
                 self.config.clamp_values();
+                self.theme_version = self.theme_version.wrapping_add(1);
                 let _ = self.config.save();
                 self.sync_child_styles(cx);
             }
             SettingsAction::SetTintPreset(preset) => {
                 self.config.glass_tint_preset = preset;
                 self.config.glass_tint_color = None;
+                self.theme_version = self.theme_version.wrapping_add(1);
                 self.ensure_dwm_synced();
                 if self.view_mode == ViewMode::Grid {
                     self.sync_glance_card_border_colors();
                 }
                 if let Some((_, _, s_hwnd)) = self.settings_window {
-                    let is_light = self.current_glass_style().is_light();
+                    let is_light = self.global_glass_style().is_light();
                     gpui_glass_ui::sync_window_blur(s_hwnd, BackgroundMode::FrostedGlass, is_light);
                 }
                 let _ = self.config.save();
                 self.sync_child_styles(cx);
             }
             SettingsAction::SetTintColor(color) => {
-                let prev_is_light = self.current_glass_style().is_light();
+                let prev_global_light = self.global_glass_style().is_light();
                 self.config.glass_tint_color = color;
+                self.theme_version = self.theme_version.wrapping_add(1);
                 let _ = self.config.save();
-                let next_is_light = self.current_glass_style().is_light();
-                if prev_is_light != next_is_light {
-                    self.ensure_dwm_synced();
-                    if self.view_mode == ViewMode::Grid {
-                        self.sync_glance_card_border_colors();
-                    }
+                let next_global_light = self.global_glass_style().is_light();
+                if prev_global_light != next_global_light {
                     if let Some((_, _, s_hwnd)) = self.settings_window {
                         gpui_glass_ui::sync_window_blur(
                             s_hwnd,
                             BackgroundMode::FrostedGlass,
-                            next_is_light,
+                            next_global_light,
                         );
                     }
-                    self.sync_child_styles(cx);
-                } else if self.view_mode == ViewMode::Grid {
-                    self.sync_all_glance_window_states(cx);
                 }
+                self.ensure_dwm_synced();
+                if self.view_mode == ViewMode::Grid {
+                    self.sync_glance_card_border_colors();
+                }
+                self.sync_child_styles(cx);
             }
             SettingsAction::SetTintOpacity(op) => {
                 self.config.glass_tint_opacity = op;
                 self.config.clamp_values();
+                self.theme_version = self.theme_version.wrapping_add(1);
                 let _ = self.config.save();
                 self.sync_child_styles(cx);
             }
             SettingsAction::SetBackgroundPattern(pattern) => {
                 self.config.background_pattern = pattern;
+                self.theme_version = self.theme_version.wrapping_add(1);
                 let _ = self.config.save();
                 if self.view_mode == ViewMode::Grid {
                     self.sync_all_glance_window_states(cx);
@@ -2369,6 +2865,7 @@ impl RapidNotesApp {
                 if (self.config.background_pattern_opacity - prev).abs() < 1e-4 {
                     return;
                 }
+                self.theme_version = self.theme_version.wrapping_add(1);
                 let _ = self.config.save();
                 if self.view_mode == ViewMode::Grid {
                     self.sync_all_glance_window_states(cx);
@@ -2382,6 +2879,7 @@ impl RapidNotesApp {
                 if (self.config.background_pattern_grid_size - prev).abs() < 1e-4 {
                     return;
                 }
+                self.theme_version = self.theme_version.wrapping_add(1);
                 let _ = self.config.save();
                 if self.view_mode == ViewMode::Grid {
                     self.sync_all_glance_window_states(cx);
@@ -2425,6 +2923,7 @@ impl RapidNotesApp {
                 self.sync_config_note_metadata();
                 self.glance_prewarm_ready = false;
                 let _ = self.config.save();
+                self.sync_after_active_note_changed(cx);
             }
             SettingsAction::OpenNotesFolder => {
                 self.open_notes_folder_in_explorer();
@@ -2498,6 +2997,10 @@ impl RapidNotesApp {
                 self.config.auto_delete_empty = val;
                 let _ = self.config.save();
             }
+            SettingsAction::TabChanged(tab) => {
+                self.active_settings_tab = tab;
+                return;
+            }
             SettingsAction::RecordingChanged(target) => {
                 self.recording_target = target;
                 let pause_global = target == Some(RecordingTarget::GlobalToggle);
@@ -2523,6 +3026,7 @@ impl RapidNotesApp {
         }
 
         self.sync_settings_window(cx);
+        self.sync_note_appearance_window(cx);
         cx.notify();
     }
 
@@ -2533,6 +3037,9 @@ impl RapidNotesApp {
             return;
         }
         self.notes.create_note();
+        if let Some(name) = self.notes.active_filename() {
+            self.config.note_themes.remove(&name);
+        }
         self.notes_version = self.notes_version.wrapping_add(1);
         self.sync_config_note_metadata();
         self.glance_prewarm_ready = false;
@@ -2548,9 +3055,10 @@ impl RapidNotesApp {
             ed.set_content(text, true, cx);
             ed.focus(window, cx);
         });
+        self.sync_after_active_note_changed(cx);
         self.slide_dir = 1.0;
         self.slide_started_at = Some(Instant::now());
-        self.nav_flash_until = Some(Instant::now() + Duration::from_millis(1400));
+        self.flash_bottom_nav(Duration::from_millis(1400), window, cx);
         self.show_toast("New note created");
         cx.notify();
     }
@@ -2579,10 +3087,11 @@ impl RapidNotesApp {
                     ed.focus(window, cx);
                 }
             });
+            self.sync_after_active_note_changed(cx);
             if is_ed {
                 self.slide_dir = dir_hint;
                 self.slide_started_at = Some(Instant::now());
-                self.nav_flash_until = Some(Instant::now() + Duration::from_millis(1400));
+                self.flash_bottom_nav(Duration::from_millis(1400), window, cx);
             } else {
                 self.slide_started_at = None;
             }
@@ -2614,17 +3123,25 @@ impl RapidNotesApp {
                     ed.focus(window, cx);
                 }
             });
+            self.sync_after_active_note_changed(cx);
             self.slide_dir = if new_idx > prev { 1.0 } else { -1.0 };
             self.slide_started_at = Some(Instant::now());
-            self.nav_flash_until = Some(Instant::now() + Duration::from_millis(1400));
+            self.flash_bottom_nav(Duration::from_millis(1400), window, cx);
             cx.notify();
         } else {
-            self.nav_flash_until = Some(Instant::now() + Duration::from_millis(900));
+            self.flash_bottom_nav(Duration::from_millis(900), window, cx);
         }
     }
 
     fn delete_note_at(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let deleted_filename = self.notes.notes.get(idx).map(|n| n.filename.clone());
         if self.notes.delete_note(idx) {
+            self.last_deleted_theme = deleted_filename.and_then(|name| {
+                self.config
+                    .note_themes
+                    .remove(&name)
+                    .map(|ov| (name, ov))
+            });
             self.notes_version = self.notes_version.wrapping_add(1);
             self.sync_config_note_metadata();
             let _ = self.config.save();
@@ -2641,6 +3158,7 @@ impl RapidNotesApp {
                     ed.focus(window, cx);
                 }
             });
+            self.sync_after_active_note_changed(cx);
             self.show_toast("Note deleted");
             cx.notify();
         }
@@ -2670,11 +3188,7 @@ impl RapidNotesApp {
             self.grid_hovered_idx = None;
         }
 
-        let style = self.current_glass_style();
-        let max_lines = ((self.glance_card_size_logical[1] / (self.config.editor_font_size * 1.2))
-            .ceil() as usize)
-            .clamp(12, 80);
-        self.ensure_grid_preview_cache(&style.palette(), max_lines);
+        self.ensure_grid_preview_cache();
 
         let mut pool: VecDeque<GlanceCardWindowEntry> = self.glance_card_windows.drain(..).collect();
         let [work_w_l, work_h_l] = self.glance_work_logical_size();
@@ -2687,7 +3201,12 @@ impl RapidNotesApp {
             }
             if let Some(mut entry) = pool.pop_front() {
                 entry.card_idx = card_idx;
-                let state = self.build_glance_card_state(card_idx, &style);
+                let state = self.build_glance_card_state(card_idx);
+                let card_is_light = state.glass_style.is_light();
+                if entry.synced_is_light != card_is_light {
+                    sync_window_blur(entry.hwnd, BackgroundMode::FrostedGlass, card_is_light);
+                    entry.synced_is_light = card_is_light;
+                }
                 let ent = entry.entity.clone();
                 cx.defer(move |cx| {
                     let _ = ent.update(cx, |view, cx| {
@@ -2704,7 +3223,6 @@ impl RapidNotesApp {
                     self.spawn_glance_card_window(
                         card_idx,
                         self.glance_origin_px,
-                        &style,
                         window,
                         cx,
                     );
@@ -2722,6 +3240,7 @@ impl RapidNotesApp {
     }
 
     fn shutdown_and_close(&mut self, cx: &mut Context<Self>) {
+        self.close_all_editor_overlays(cx);
         self.close_all_glance_windows(cx);
         if self.view_mode == ViewMode::Editor && self.glance_finalize_frames == 0 {
             if let Some(pos_px) = get_window_pos_px(self.hwnd).or(self.last_observed_pos_px) {
@@ -2733,6 +3252,12 @@ impl RapidNotesApp {
         if let Some((handle, _, s_hwnd)) = self.settings_window.take() {
             if let Some(p) = get_window_pos_px(s_hwnd) {
                 self.config.settings_window_pos = Some([p[0] as f32, p[1] as f32]);
+            }
+            let _ = handle.update(cx, |_, win, _| win.remove_window());
+        }
+        if let Some((handle, _, a_hwnd, _)) = self.note_appearance_window.take() {
+            if let Some(p) = get_window_pos_px(a_hwnd) {
+                self.config.note_appearance_window_pos = Some([p[0] as f32, p[1] as f32]);
             }
             let _ = handle.update(cx, |_, win, _| win.remove_window());
         }
@@ -2873,7 +3398,7 @@ impl RapidNotesApp {
                     self.startup_frames,
                     guard_uncloak,
                     self.resizing_drag,
-                    self.settings_window.is_some(),
+                    self.settings_window.is_some() || self.note_appearance_window.is_some(),
                     self.hwnd,
                     self.foreground_at_summon,
                     get_foreground_hwnd(),
@@ -2900,6 +3425,7 @@ impl RapidNotesApp {
                 if changed {
                     self.last_observed_pos_px = Some(pos_px);
                     self.pos_dirty_since = Some(Instant::now());
+                    self.schedule_editor_overlay_sync(window, cx);
                 }
             }
         }
@@ -3190,6 +3716,12 @@ impl RapidNotesApp {
                     cx,
                 );
             }
+            GlanceAction::OpenNoteAppearance(note_idx) => {
+                if let Some(n) = self.notes.notes.get(note_idx) {
+                    let filename = n.filename.clone();
+                    self.open_note_appearance_window(filename, window, cx);
+                }
+            }
             GlanceAction::CopyNote(note_idx) => {
                 if let Some(n) = self.notes.notes.get(note_idx) {
                     cx.write_to_clipboard(ClipboardItem::new_string(n.content.clone()));
@@ -3308,8 +3840,117 @@ impl Focusable for RapidNotesApp {
     }
 }
 
+struct ChromeOverlayBackdrop {
+    image: Arc<RenderImage>,
+    is_light: bool,
+    custom_tint_rgb: Option<[u8; 3]>,
+}
+
+impl ChromeOverlayBackdrop {
+    fn matches_style(&self, style: &GlassStyle) -> bool {
+        self.is_light == style.is_light() && self.custom_tint_rgb == style.custom_tint_rgb
+    }
+}
+
+fn chrome_overlay_tint_rgb(style: &GlassStyle) -> [u8; 3] {
+    if let Some(rgb) = style.custom_tint_rgb {
+        rgb
+    } else if style.is_light() {
+        [246, 246, 246]
+    } else {
+        [28, 28, 28]
+    }
+}
+
+/// Returns `(acrylic_wash_bg, fallback_bg, divider_border)` for in-window chrome overlays.
+fn chrome_overlay_colors(style: &GlassStyle) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla) {
+    let [r, g, b] = chrome_overlay_tint_rgb(style);
+    if style.is_light() {
+        (
+            rgba_u8(r, g, b, 108),
+            rgba_u8(r, g, b, 206),
+            rgba_u8(0, 0, 0, 38),
+        )
+    } else {
+        (
+            rgba_u8(r, g, b, 96),
+            rgba_u8(r, g, b, 198),
+            rgba_u8(255, 255, 255, 52),
+        )
+    }
+}
+
+fn compute_chrome_strip_capture_rects(
+    win_rect_px: [i32; 4],
+    is_top: bool,
+    bar_h_logical: f32,
+    scale: f32,
+) -> ([i32; 4], [i32; 4]) {
+    let scale = scale.max(1.0);
+    let corner_inset = (3.0 * scale).ceil() as i32;
+    let bar_h_px = (bar_h_logical * scale).round() as i32;
+    let inner_bleed = (12.0 * scale).round() as i32;
+    let left = win_rect_px[0] + corner_inset;
+    let right = (win_rect_px[2] - corner_inset).max(left + 4);
+    if is_top {
+        let top = win_rect_px[1] + corner_inset;
+        let max_bottom = (win_rect_px[3] - corner_inset).max(top + 4);
+        let crop_bottom = (win_rect_px[1] + bar_h_px).clamp(top + 4, max_bottom);
+        let cap_bottom = (crop_bottom + inner_bleed).clamp(crop_bottom, max_bottom);
+        ([left, top, right, cap_bottom], [left, top, right, crop_bottom])
+    } else {
+        let bottom = win_rect_px[3] - corner_inset;
+        let min_top = (win_rect_px[1] + corner_inset).min(bottom - 4);
+        let crop_top = (win_rect_px[3] - bar_h_px).clamp(min_top, bottom - 4);
+        let cap_top = (crop_top - inner_bleed).clamp(min_top, crop_top);
+        ([left, cap_top, right, bottom], [left, crop_top, right, bottom])
+    }
+}
+
+fn render_blurred_backdrop_layer(img: Arc<RenderImage>) -> gpui::Div {
+    gpui::div().absolute().inset_0().child(
+        canvas(
+            |_, _, _| {},
+            move |rect, _, window, _| {
+                let _ = window.paint_image(rect, rect, px(0.0).into(), img.clone(), 0, false);
+            },
+        )
+        .size_full(),
+    )
+}
+
+fn compute_chrome_hover(
+    y: f32,
+    viewport_h: f32,
+    prev_top: bool,
+    prev_bottom: bool,
+) -> (bool, bool) {
+    if viewport_h <= 0.0 || y < 0.0 || y > viewport_h {
+        return (false, false);
+    }
+    let mut top = if prev_top {
+        y <= TOP_BAR_HEIGHT + 4.0
+    } else {
+        y <= CHROME_HOVER_TRIGGER
+    };
+    let mut bottom = if prev_bottom {
+        y >= viewport_h - BOTTOM_BAR_HEIGHT - 4.0
+    } else {
+        y >= viewport_h - CHROME_HOVER_TRIGGER
+    };
+    if top && bottom && viewport_h < TOP_BAR_HEIGHT + BOTTOM_BAR_HEIGHT + 16.0 {
+        if y < viewport_h * 0.5 {
+            bottom = false;
+        } else {
+            top = false;
+        }
+    }
+    (top, bottom)
+}
+
 impl Render for RapidNotesApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_stale_overlay_backdrops(window);
         let style = self.current_glass_style();
         let palette = style.palette();
 
@@ -3324,7 +3965,14 @@ impl Render for RapidNotesApp {
                 let bottom_off = if self.view_mode == ViewMode::Grid {
                     18.0
                 } else {
-                    BOTTOM_BAR_HEIGHT + 6.0
+                    let nav_flashing = self
+                        .nav_flash_until
+                        .is_some_and(|until| Instant::now() < until);
+                    if self.config.always_show_chrome || self.bottom_hovered || nav_flashing {
+                        BOTTOM_BAR_HEIGHT + 8.0
+                    } else {
+                        NOTE_CONTENT_PADDING
+                    }
                 };
                 Some(
                     div()
@@ -3349,7 +3997,7 @@ impl Render for RapidNotesApp {
         }
 
         let body: AnyElement = match self.view_mode {
-            ViewMode::Editor => self.render_editor_view(palette, window, cx),
+            ViewMode::Editor => self.render_editor_view(&style, window, cx),
             ViewMode::Grid => self.render_grid_view(&style, window, cx),
         };
 
@@ -3371,12 +4019,29 @@ impl Render for RapidNotesApp {
                         (this.resize_start_size[1] + dy).clamp(280.0, 900.0).round();
                     this.ensure_window_size_synced(window);
                     cx.notify();
-                } else if this.view_mode == ViewMode::Editor {
+                } else if this.view_mode == ViewMode::Editor && !this.config.always_show_chrome {
                     let h = f32::from(window.viewport_size().height);
                     let y = f32::from(ev.position.y);
-                    let top_h = y <= TOP_BAR_HEIGHT + 4.0;
-                    let bot_h = y >= h - BOTTOM_BAR_HEIGHT - 4.0;
+                    let (mut top_h, mut bot_h) =
+                        compute_chrome_hover(y, h, this.top_hovered, this.bottom_hovered);
+                    if this.editor.read(cx).is_selecting() {
+                        top_h &= this.top_hovered;
+                        bot_h &= this.bottom_hovered;
+                    }
                     if top_h != this.top_hovered || bot_h != this.bottom_hovered {
+                        let was_nav_flashing = this
+                            .nav_flash_until
+                            .is_some_and(|until| Instant::now() < until);
+                        if top_h && !this.top_hovered {
+                            this.capture_chrome_overlay_backdrop(true, window, cx);
+                        } else if !top_h && this.top_hovered {
+                            this.clear_chrome_overlay_backdrop(true);
+                        }
+                        if bot_h && !this.bottom_hovered && !was_nav_flashing {
+                            this.capture_chrome_overlay_backdrop(false, window, cx);
+                        } else if !bot_h && this.bottom_hovered && !was_nav_flashing {
+                            this.clear_chrome_overlay_backdrop(false);
+                        }
                         this.top_hovered = top_h;
                         this.bottom_hovered = bot_h;
                         cx.notify();
@@ -3409,31 +4074,401 @@ impl Render for RapidNotesApp {
 }
 
 impl RapidNotesApp {
+    fn restore_last_deleted_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.notes.undo_delete() {
+            if let Some((_, ov)) = self.last_deleted_theme.take()
+                && let Some(restored_name) = self.notes.active_filename()
+            {
+                self.config.note_themes.insert(restored_name, ov);
+            }
+            self.notes_version = self.notes_version.wrapping_add(1);
+            self.sync_config_note_metadata();
+            let _ = self.config.save();
+            let text = self
+                .notes
+                .active_note()
+                .map(|n| n.content.clone())
+                .unwrap_or_default();
+            self.editor.update(cx, |ed, cx| {
+                ed.set_content(text, true, cx);
+                ed.focus(window, cx);
+            });
+            self.sync_after_active_note_changed(cx);
+            self.show_toast("Restored deleted note");
+            cx.notify();
+        }
+    }
+
+    fn hide_overlay_entry<V: 'static>(entry: &mut Option<NativeOverlayEntry<V>>) {
+        if let Some(ov) = entry.as_mut()
+            && ov.visible
+        {
+            ov.visible = false;
+            ov.cloaked = true;
+            ov.warmup_frames = 0;
+            ov.last_rect_px = None;
+            set_window_cloaked(ov.hwnd, true);
+            hide_window(ov.hwnd);
+        }
+    }
+
+    fn close_overlay_entry<V: 'static>(
+        entry: &mut Option<NativeOverlayEntry<V>>,
+        cx: &mut App,
+    ) {
+        if let Some(ov) = entry.take() {
+            let _ = ov.handle.update(cx, |_, win, _| win.remove_window());
+        }
+    }
+
+    fn hide_all_editor_overlays(&mut self) {
+        Self::hide_overlay_entry(&mut self.format_overlay);
+    }
+
+    fn close_all_editor_overlays(&mut self, cx: &mut App) {
+        Self::close_overlay_entry(&mut self.format_overlay, cx);
+    }
+
+    fn step_overlay_entry_warmup<V: 'static>(entry: &mut Option<NativeOverlayEntry<V>>) {
+        if let Some(ov) = entry.as_mut()
+            && ov.visible
+            && ov.warmup_frames > 0
+        {
+            ov.warmup_frames -= 1;
+            if ov.warmup_frames == 0 && ov.cloaked {
+                sync_window_blur(ov.hwnd, BackgroundMode::FrostedGlass, ov.synced_is_light);
+                flush_dwm();
+                set_window_cloaked(ov.hwnd, false);
+                ov.cloaked = false;
+            }
+        }
+    }
+
+    fn step_overlay_warmups(&mut self) {
+        Self::step_overlay_entry_warmup(&mut self.format_overlay);
+    }
+
+    fn clear_chrome_overlay_backdrop(&mut self, is_top: bool) {
+        let slot = if is_top {
+            &mut self.top_overlay_backdrop
+        } else {
+            &mut self.bottom_overlay_backdrop
+        };
+        if let Some(old) = slot.take() {
+            self.stale_overlay_backdrops.push(old.image);
+        }
+    }
+
+    fn clear_all_chrome_overlay_backdrops(&mut self) {
+        self.clear_chrome_overlay_backdrop(true);
+        self.clear_chrome_overlay_backdrop(false);
+    }
+
+    fn flush_stale_overlay_backdrops(&mut self, window: &mut Window) {
+        for img in self.stale_overlay_backdrops.drain(..) {
+            let _ = window.drop_image(img);
+        }
+    }
+
+    fn capture_chrome_overlay_backdrop(&mut self, is_top: bool, window: &Window, cx: &App) {
+        if self.view_mode != ViewMode::Editor
+            || self.window_hidden
+            || self.config.always_show_chrome
+            || self.uncloak_frames_remaining > 0
+            || self.resizing_drag
+        {
+            return;
+        }
+        let Some(win_rect) = get_window_rect_px(self.hwnd) else {
+            return;
+        };
+        let bar_h = if is_top {
+            TOP_BAR_HEIGHT
+        } else {
+            BOTTOM_BAR_HEIGHT
+        };
+        let (capture_rect, crop_rect) = compute_chrome_strip_capture_rects(
+            win_rect,
+            is_top,
+            bar_h,
+            window.scale_factor(),
+        );
+        let Some(image) = capture_blurred_region_image(
+            capture_rect,
+            crop_rect,
+            window.scale_factor(),
+            5,
+            cx.svg_renderer(),
+        ) else {
+            return;
+        };
+        let style = self.current_glass_style();
+        self.clear_chrome_overlay_backdrop(is_top);
+        let entry = ChromeOverlayBackdrop {
+            image,
+            is_light: style.is_light(),
+            custom_tint_rgb: style.custom_tint_rgb,
+        };
+        if is_top {
+            self.top_overlay_backdrop = Some(entry);
+        } else {
+            self.bottom_overlay_backdrop = Some(entry);
+        }
+    }
+
+    fn flash_bottom_nav(&mut self, duration: Duration, window: &Window, cx: &App) {
+        let was_showing =
+            self.bottom_hovered || self.nav_flash_until.is_some_and(|u| Instant::now() < u);
+        if !was_showing && !self.config.always_show_chrome && self.view_mode == ViewMode::Editor {
+            self.capture_chrome_overlay_backdrop(false, window, cx);
+        }
+        self.nav_flash_until = Some(Instant::now() + duration);
+    }
+
+    fn poll_chrome_hover_from_cursor(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.view_mode != ViewMode::Editor
+            || self.window_hidden
+            || self.config.always_show_chrome
+            || self.resizing_drag
+            || !(self.top_hovered || self.bottom_hovered)
+        {
+            return;
+        }
+        let Some(cursor) = get_cursor_pos_px() else {
+            return;
+        };
+        let Some(rect) = get_window_rect_px(self.hwnd) else {
+            return;
+        };
+        let scale = window.scale_factor().max(1.0);
+        let viewport_h = f32::from(window.viewport_size().height);
+
+        let (mut next_top, mut next_bot) = if cursor[0] < rect[0]
+            || cursor[0] > rect[2]
+            || cursor[1] < rect[1]
+            || cursor[1] > rect[3]
+        {
+            (false, false)
+        } else {
+            let local_y = (cursor[1] - rect[1]) as f32 / scale;
+            compute_chrome_hover(local_y, viewport_h, self.top_hovered, self.bottom_hovered)
+        };
+
+        if self.editor.read(cx).is_selecting() {
+            next_top &= self.top_hovered;
+            next_bot &= self.bottom_hovered;
+        }
+
+        if next_top != self.top_hovered || next_bot != self.bottom_hovered {
+            if !next_top && self.top_hovered {
+                self.clear_chrome_overlay_backdrop(true);
+            }
+            if !next_bot
+                && self.bottom_hovered
+                && !self.nav_flash_until.is_some_and(|u| Instant::now() < u)
+            {
+                self.clear_chrome_overlay_backdrop(false);
+            }
+            self.top_hovered = next_top;
+            self.bottom_hovered = next_bot;
+            cx.notify();
+        }
+    }
+
+    fn schedule_editor_overlay_sync(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.overlays_sync_scheduled {
+            return;
+        }
+        self.overlays_sync_scheduled = true;
+        let entity = cx.entity().downgrade();
+        let main_win = window.window_handle();
+        cx.defer(move |cx| {
+            let _ = main_win.update(cx, |_, win, cx| {
+                let _ = entity.update(cx, |app, cx| {
+                    app.overlays_sync_scheduled = false;
+                    app.sync_editor_overlays(win, cx);
+                });
+            });
+        });
+    }
+
+    fn apply_overlay_geometry<V: 'static>(
+        entry: &mut NativeOverlayEntry<V>,
+        pos_px: [i32; 2],
+        size_px: [i32; 2],
+        logical_w: f32,
+        logical_h: f32,
+        always_on_top: bool,
+        is_light: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if entry.synced_always_on_top != always_on_top {
+            set_window_always_on_top(entry.hwnd, always_on_top);
+            entry.synced_always_on_top = always_on_top;
+        }
+        if entry.synced_is_light != is_light {
+            sync_window_blur(entry.hwnd, BackgroundMode::FrostedGlass, is_light);
+            entry.synced_is_light = is_light;
+        }
+        if !entry.visible {
+            entry.visible = true;
+            entry.cloaked = true;
+            entry.warmup_frames = 2;
+            set_window_cloaked(entry.hwnd, true);
+            show_overlay_window_px_no_activate(entry.hwnd, pos_px, size_px, always_on_top);
+            entry.last_rect_px = Some((pos_px, size_px));
+            let _ = entry.handle.update(cx, |_, win, _| {
+                win.resize(size(px(logical_w), px(logical_h)));
+            });
+            cx.notify();
+        } else if entry.last_rect_px != Some((pos_px, size_px)) {
+            show_overlay_window_px_no_activate(entry.hwnd, pos_px, size_px, always_on_top);
+            entry.last_rect_px = Some((pos_px, size_px));
+            let _ = entry.handle.update(cx, |_, win, _| {
+                win.resize(size(px(logical_w), px(logical_h)));
+            });
+        }
+    }
+
+    fn sync_editor_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view_mode != ViewMode::Editor
+            || self.window_hidden
+            || self.uncloak_frames_remaining > 0
+            || self.resizing_drag
+            || self.slide_started_at.is_some()
+        {
+            self.hide_all_editor_overlays();
+            return;
+        }
+
+        let Some(info) = self.editor.read(cx).selection_overlay_info(window) else {
+            Self::hide_overlay_entry(&mut self.format_overlay);
+            return;
+        };
+
+        let Some(rect_px) = get_window_rect_px(self.hwnd) else {
+            self.hide_all_editor_overlays();
+            return;
+        };
+
+        let scale = window.scale_factor().max(1.0);
+        let glass_style = self.current_glass_style();
+        let is_light = glass_style.is_light();
+        let always_on_top = self.config.always_on_top;
+
+        let fmt_state = FormatPanelOverlayState {
+            glass_style,
+            format_state: info.format_state,
+        };
+        let fmt_size_px = [
+            (SELECTION_PANEL_WIDTH * scale).round() as i32,
+            (SELECTION_PANEL_HEIGHT * scale).round() as i32,
+        ];
+        let raw_pos_px = [
+            rect_px[0] + (info.window_pos.0 * scale).round() as i32,
+            rect_px[1] + (info.window_pos.1 * scale).round() as i32,
+        ];
+        let work_rect =
+            get_monitor_work_area_for_hwnd(self.hwnd, Some([rect_px[0], rect_px[1]]));
+        let fmt_pos_px = [
+            raw_pos_px[0].clamp(
+                work_rect[0] + 4,
+                (work_rect[2] - fmt_size_px[0] - 4).max(work_rect[0] + 4),
+            ),
+            raw_pos_px[1].clamp(
+                work_rect[1] + 4,
+                (work_rect[3] - fmt_size_px[1] - 4).max(work_rect[1] + 4),
+            ),
+        ];
+
+        if self.format_overlay.is_none() {
+            let main_entity = cx.entity().downgrade();
+            let main_win = window.window_handle();
+            let opts = glass_overlay_window_options(
+                "Rapid Notes Format Overlay",
+                size(px(SELECTION_PANEL_WIDTH), px(SELECTION_PANEL_HEIGHT)),
+            );
+            let mut created_hwnd = None;
+            let mut created_entity = None;
+            if let Ok(handle) = cx.open_window(opts, |win, cx| {
+                let ov_hwnd = extract_hwnd(win);
+                created_hwnd = ov_hwnd;
+                configure_no_activate_overlay_window(ov_hwnd, self.hwnd);
+                set_window_always_on_top(ov_hwnd, always_on_top);
+                sync_window_blur(ov_hwnd, BackgroundMode::FrostedGlass, is_light);
+                set_window_cloaked(ov_hwnd, true);
+                hide_window(ov_hwnd);
+
+                let view = cx.new(|_| {
+                    FormatPanelOverlayView::new(fmt_state, move |action, cx| {
+                        let main_entity = main_entity.clone();
+                        let main_win = main_win;
+                        cx.defer(move |cx| {
+                            let _ = main_win.update(cx, |_, win, cx| {
+                                let _ = main_entity.update(cx, |app, cx| {
+                                    app.editor.update(cx, |ed, cx| {
+                                        ed.apply_format_panel_action(action, win, cx);
+                                    });
+                                });
+                            });
+                        });
+                    })
+                });
+                created_entity = Some(view.downgrade());
+                view
+            }) && let Some(entity) = created_entity
+            {
+                self.format_overlay = Some(NativeOverlayEntry {
+                    handle,
+                    entity,
+                    hwnd: created_hwnd,
+                    visible: false,
+                    cloaked: true,
+                    warmup_frames: 0,
+                    last_rect_px: None,
+                    synced_is_light: is_light,
+                    synced_always_on_top: always_on_top,
+                });
+            }
+        } else if let Some(ref ov) = self.format_overlay {
+            let _ = ov.entity.update(cx, |view, cx| {
+                view.update_state(fmt_state, cx);
+            });
+        }
+
+        if let Some(mut entry) = self.format_overlay.take() {
+            Self::apply_overlay_geometry(
+                &mut entry,
+                fmt_pos_px,
+                fmt_size_px,
+                SELECTION_PANEL_WIDTH,
+                SELECTION_PANEL_HEIGHT,
+                always_on_top,
+                is_light,
+                cx,
+            );
+            self.format_overlay = Some(entry);
+        }
+    }
+
     fn render_editor_view(
         &mut self,
-        p: gpui_glass_ui::GlassPalette,
-        _window: &mut Window,
+        style: &GlassStyle,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let p = style.palette();
+        let (wash_bg, fallback_bg, divider_border) = chrome_overlay_colors(style);
         let entity = cx.entity().clone();
         let nav_flashing = self
             .nav_flash_until
             .is_some_and(|until| Instant::now() < until);
-        if !nav_flashing {
+        if !nav_flashing && self.nav_flash_until.is_some() {
             self.nav_flash_until = None;
+            if !self.bottom_hovered {
+                self.clear_chrome_overlay_backdrop(false);
+            }
         }
-
-        let top_alpha = if self.config.always_show_chrome || self.top_hovered {
-            1.0
-        } else {
-            0.0
-        };
-        let bottom_alpha = if self.config.always_show_chrome || self.bottom_hovered || nav_flashing
-        {
-            1.0
-        } else {
-            0.0
-        };
 
         let active_idx = self.notes.active_idx;
         let total = self.notes.notes.len();
@@ -3446,6 +4481,26 @@ impl RapidNotesApp {
 
         let slide_x = self.current_slide_offset();
         let settings_open = self.settings_window.is_some();
+        let note_appearance_open = self.note_appearance_window.is_some();
+        let docked = self.config.always_show_chrome;
+        let show_top = docked || self.top_hovered;
+        let show_bottom = docked || self.bottom_hovered || nav_flashing;
+        let top_backdrop_img = (!docked)
+            .then(|| {
+                self.top_overlay_backdrop
+                    .as_ref()
+                    .filter(|b| b.matches_style(style))
+                    .map(|b| b.image.clone())
+            })
+            .flatten();
+        let bottom_backdrop_img = (!docked)
+            .then(|| {
+                self.bottom_overlay_backdrop
+                    .as_ref()
+                    .filter(|b| b.matches_style(style))
+                    .map(|b| b.image.clone())
+            })
+            .flatten();
 
         let hide_tip = if self.config.always_on_top {
             "Unpin to Hide".to_string()
@@ -3457,134 +4512,6 @@ impl RapidNotesApp {
         } else {
             format!("Pin Always on Top ({})", self.config.keybinds.toggle_always_on_top)
         };
-
-        let top_bar = div()
-            .w_full()
-            .h(px(TOP_BAR_HEIGHT))
-            .px(px(14.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .id("rn_top_drag_zone")
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .window_control_area(WindowControlArea::Drag)
-                    .when(top_alpha > 0.01, |el| {
-                        el.child(
-                            div()
-                                .font(ui_font(false))
-                                .text_size(px(11.5))
-                                .text_color(with_alpha(p.muted_text, top_alpha))
-                                .child(format!("Note {} / {}", active_idx + 1, total)),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        GlassIconButton::new("btn_new", GlassIconKind::Plus, p)
-                            .size(TOP_BAR_BUTTON_SIZE)
-                            .alpha(top_alpha)
-                            .tooltip(format!("New Note ({})", self.config.keybinds.new_note))
-                            .on_click({
-                                let entity = entity.clone();
-                                move |_, window, cx| {
-                                    entity.update(cx, |app, cx| {
-                                        app.create_and_focus_new_note(window, cx);
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        GlassIconButton::new("btn_grid", GlassIconKind::Grid, p)
-                            .size(TOP_BAR_BUTTON_SIZE)
-                            .alpha(top_alpha)
-                            .tooltip(format!(
-                                "At-a-Glance Grid ({})",
-                                self.config.keybinds.toggle_grid_view
-                            ))
-                            .on_click({
-                                let entity = entity.clone();
-                                move |_, window, cx| {
-                                    entity.update(cx, |app, cx| app.enter_grid_mode(window, cx));
-                                }
-                            }),
-                    )
-                    .child(
-                        GlassIconButton::new("btn_copy", GlassIconKind::Copy, p)
-                            .size(TOP_BAR_BUTTON_SIZE)
-                            .alpha(top_alpha)
-                            .tooltip(format!("Copy Note ({})", self.config.keybinds.copy_note))
-                            .on_click({
-                                let entity = entity.clone();
-                                move |_, window, cx| {
-                                    entity.update(cx, |app, cx| {
-                                        app.execute_in_app_action(InAppAction::CopyNote, window, cx);
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        GlassIconButton::new("btn_pin", GlassIconKind::Pin, p)
-                            .size(TOP_BAR_BUTTON_SIZE)
-                            .active(self.config.always_on_top)
-                            .alpha(top_alpha)
-                            .tooltip(pin_tip)
-                            .on_click({
-                                let entity = entity.clone();
-                                move |_, window, cx| {
-                                    entity.update(cx, |app, cx| {
-                                        app.execute_in_app_action(
-                                            InAppAction::ToggleAlwaysOnTop,
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        GlassIconButton::new("btn_settings", GlassIconKind::Gear, p)
-                            .size(TOP_BAR_BUTTON_SIZE)
-                            .active(settings_open)
-                            .alpha(top_alpha)
-                            .tooltip(format!("Settings ({})", self.config.keybinds.open_settings))
-                            .on_click({
-                                let entity = entity.clone();
-                                move |_, window, cx| {
-                                    entity.update(cx, |app, cx| {
-                                        app.open_settings_window(window, cx);
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        GlassIconButton::new("btn_hide", GlassIconKind::Hide, p)
-                            .size(TOP_BAR_BUTTON_SIZE)
-                            .alpha(top_alpha)
-                            .tooltip(hide_tip)
-                            .on_click({
-                                let entity = entity.clone();
-                                move |_, window, cx| {
-                                    entity.update(cx, |app, cx| {
-                                        if app.config.always_on_top {
-                                            app.show_toast("Pinned on top — unpin to hide");
-                                        } else {
-                                            app.hide_to_tray(window, cx);
-                                        }
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    ),
-            );
 
         let search_strip = if self.search_open {
             let query = self.search_input.read(cx).text().trim().to_ascii_lowercase();
@@ -3602,8 +4529,18 @@ impl RapidNotesApp {
             };
 
             Some(
-                div().pb(px(6.0)).child(
-                    GlassCard::new(p)
+                div().pb(px(8.0)).child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(p.overlay_fill(1.0))
+                        .border_1()
+                        .border_color(p.overlay_stroke)
+                        .shadow_md()
                         .child(
                             div()
                                 .w_full()
@@ -3661,15 +4598,212 @@ impl RapidNotesApp {
             None
         };
 
-        let bottom_bar = div()
-            .w_full()
-            .h(px(BOTTOM_BAR_HEIGHT))
-            .px(px(12.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .when(bottom_alpha > 0.01, |el| {
-                el.child(
+        let top_bar = show_top.then(|| {
+            let has_backdrop = top_backdrop_img.is_some();
+            div()
+                .id(if docked { "rn_top_chrome" } else { "rn_top_overlay" })
+                .w_full()
+                .h(px(TOP_BAR_HEIGHT))
+                .when(!docked, |el| {
+                    el.absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .overflow_hidden()
+                        .border_b_1()
+                        .border_color(divider_border)
+                        .occlude()
+                        .cursor_default()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when_some(top_backdrop_img, |el, img| {
+                            el.child(render_blurred_backdrop_layer(img))
+                        })
+                })
+                .child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .px(px(14.0))
+                        .when(!docked, |el| {
+                            el.bg(if has_backdrop { wash_bg } else { fallback_bg })
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .id("rn_top_drag_zone")
+                                .flex_1()
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .window_control_area(WindowControlArea::Drag)
+                                .child(
+                                    div()
+                                        .font(ui_font(false))
+                                        .text_size(px(11.5))
+                                        .text_color(p.muted_text)
+                                        .child(format!("Note {} / {}", active_idx + 1, total)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                        .child(
+                            GlassIconButton::new("btn_new", GlassIconKind::Plus, p)
+                                .size(TOP_BAR_BUTTON_SIZE)
+                                .tooltip(format!("New Note ({})", self.config.keybinds.new_note))
+                                .on_click({
+                                    let entity = entity.clone();
+                                    move |_, window, cx| {
+                                        entity.update(cx, |app, cx| {
+                                            app.create_and_focus_new_note(window, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            GlassIconButton::new("btn_grid", GlassIconKind::Grid, p)
+                                .size(TOP_BAR_BUTTON_SIZE)
+                                .tooltip(format!(
+                                    "At-a-Glance Grid ({})",
+                                    self.config.keybinds.toggle_grid_view
+                                ))
+                                .on_click({
+                                    let entity = entity.clone();
+                                    move |_, window, cx| {
+                                        entity.update(cx, |app, cx| app.enter_grid_mode(window, cx));
+                                    }
+                                }),
+                        )
+                        .child(
+                            GlassIconButton::new("btn_copy", GlassIconKind::Copy, p)
+                                .size(TOP_BAR_BUTTON_SIZE)
+                                .tooltip(format!("Copy Note ({})", self.config.keybinds.copy_note))
+                                .on_click({
+                                    let entity = entity.clone();
+                                    move |_, window, cx| {
+                                        entity.update(cx, |app, cx| {
+                                            app.execute_in_app_action(
+                                                InAppAction::CopyNote,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            GlassIconButton::new("btn_pin", GlassIconKind::Pin, p)
+                                .size(TOP_BAR_BUTTON_SIZE)
+                                .active(self.config.always_on_top)
+                                .tooltip(pin_tip)
+                                .on_click({
+                                    let entity = entity.clone();
+                                    move |_, window, cx| {
+                                        entity.update(cx, |app, cx| {
+                                            app.execute_in_app_action(
+                                                InAppAction::ToggleAlwaysOnTop,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            GlassIconButton::new(
+                                "btn_note_appearance",
+                                GlassIconKind::Layers,
+                                p,
+                            )
+                            .size(TOP_BAR_BUTTON_SIZE)
+                            .active(note_appearance_open)
+                            .tooltip("Note Appearance")
+                            .on_click({
+                                let entity = entity.clone();
+                                move |_, window, cx| {
+                                    entity.update(cx, |app, cx| {
+                                        app.open_note_appearance_window_for_active(window, cx);
+                                    });
+                                }
+                            }),
+                        )
+                        .child(
+                            GlassIconButton::new("btn_settings", GlassIconKind::Gear, p)
+                                .size(TOP_BAR_BUTTON_SIZE)
+                                .active(settings_open)
+                                .tooltip(format!(
+                                    "Settings ({})",
+                                    self.config.keybinds.open_settings
+                                ))
+                                .on_click({
+                                    let entity = entity.clone();
+                                    move |_, window, cx| {
+                                        entity.update(cx, |app, cx| {
+                                            app.open_settings_window(window, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            GlassIconButton::new("btn_hide", GlassIconKind::Hide, p)
+                                .size(TOP_BAR_BUTTON_SIZE)
+                                .tooltip(hide_tip)
+                                .on_click({
+                                    let entity = entity.clone();
+                                    move |_, window, cx| {
+                                        entity.update(cx, |app, cx| {
+                                            if app.config.always_on_top {
+                                                app.show_toast("Pinned on top — unpin to hide");
+                                            } else {
+                                                app.hide_to_tray(window, cx);
+                                            }
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        ),
+                ),
+            )
+        });
+
+        let bottom_bar = show_bottom.then(|| {
+            let has_backdrop = bottom_backdrop_img.is_some();
+            div()
+                .id(if docked { "rn_bottom_chrome" } else { "rn_bottom_overlay" })
+                .w_full()
+                .h(px(BOTTOM_BAR_HEIGHT))
+                .when(!docked, |el| {
+                    el.absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .overflow_hidden()
+                        .border_t_1()
+                        .border_color(divider_border)
+                        .occlude()
+                        .cursor_default()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when_some(bottom_backdrop_img, |el, img| {
+                            el.child(render_blurred_backdrop_layer(img))
+                        })
+                })
+                .child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .pl(px(12.0))
+                        .pr(px(if docked { 12.0 } else { 18.0 }))
+                        .when(!docked, |el| {
+                            el.bg(if has_backdrop { wash_bg } else { fallback_bg })
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
                     div()
                         .flex()
                         .items_center()
@@ -3677,8 +4811,10 @@ impl RapidNotesApp {
                         .child(
                             GlassIconButton::new("nav_prev", GlassIconKind::ChevronLeft, p)
                                 .size(BOTTOM_BAR_BUTTON_SIZE)
-                                .alpha(bottom_alpha)
-                                .tooltip(format!("Previous Note ({})", self.config.keybinds.prev_note))
+                                .tooltip(format!(
+                                    "Previous Note ({})",
+                                    self.config.keybinds.prev_note
+                                ))
                                 .on_click({
                                     let entity = entity.clone();
                                     move |_, window, cx| {
@@ -3692,13 +4828,12 @@ impl RapidNotesApp {
                             div()
                                 .font(ui_font(false))
                                 .text_size(px(11.5))
-                                .text_color(with_alpha(p.secondary_text, bottom_alpha))
+                                .text_color(p.secondary_text)
                                 .child(format!("{} / {}", active_idx + 1, total)),
                         )
                         .child(
                             GlassIconButton::new("nav_next", GlassIconKind::ChevronRight, p)
                                 .size(BOTTOM_BAR_BUTTON_SIZE)
-                                .alpha(bottom_alpha)
                                 .tooltip(format!("Next Note ({})", self.config.keybinds.next_note))
                                 .on_click({
                                     let entity = entity.clone();
@@ -3711,26 +4846,20 @@ impl RapidNotesApp {
                         )
                         .child(div().w(px(4.0)))
                         .child(
-                            GlassPaginationDots::new(
-                                "nav_dots",
-                                p,
-                                total,
-                                active_idx,
-                                bottom_alpha,
-                            )
-                            .on_select({
-                                let entity = entity.clone();
-                                move |target, window, cx| {
-                                    entity.update(cx, |app, cx| {
-                                        let dir = if target > app.notes.active_idx {
-                                            1.0
-                                        } else {
-                                            -1.0
-                                        };
-                                        app.switch_to_note(target, dir, window, cx);
-                                    });
-                                }
-                            }),
+                            GlassPaginationDots::new("nav_dots", p, total, active_idx, 1.0)
+                                .on_select({
+                                    let entity = entity.clone();
+                                    move |target, window, cx| {
+                                        entity.update(cx, |app, cx| {
+                                            let dir = if target > app.notes.active_idx {
+                                                1.0
+                                            } else {
+                                                -1.0
+                                            };
+                                            app.switch_to_note(target, dir, window, cx);
+                                        });
+                                    }
+                                }),
                         ),
                 )
                 .child(
@@ -3743,14 +4872,13 @@ impl RapidNotesApp {
                                 .pr(px(4.0))
                                 .font(ui_font(false))
                                 .text_size(px(11.0))
-                                .text_color(with_alpha(p.muted_text, bottom_alpha))
+                                .text_color(p.muted_text)
                                 .child(format!("{words}w · {chars}c")),
                         )
                         .child(
                             GlassIconButton::new("nav_search", GlassIconKind::Search, p)
                                 .size(BOTTOM_BAR_BUTTON_SIZE)
                                 .active(self.search_open)
-                                .alpha(bottom_alpha)
                                 .tooltip(format!(
                                     "Search Notes ({})",
                                     self.config.keybinds.search_notes
@@ -3772,28 +4900,12 @@ impl RapidNotesApp {
                             el.child(
                                 GlassIconButton::new("nav_undo_del", GlassIconKind::Undo, p)
                                     .size(BOTTOM_BAR_BUTTON_SIZE)
-                                    .alpha(bottom_alpha)
                                     .tooltip("Restore Last Deleted Note")
                                     .on_click({
                                         let entity = entity.clone();
                                         move |_, window, cx| {
                                             entity.update(cx, |app, cx| {
-                                                if app.notes.undo_delete() {
-                                                    app.notes_version = app.notes_version.wrapping_add(1);
-                                                    app.sync_config_note_metadata();
-                                                    let _ = app.config.save();
-                                                    let text = app
-                                                        .notes
-                                                        .active_note()
-                                                        .map(|n| n.content.clone())
-                                                        .unwrap_or_default();
-                                                    app.editor.update(cx, |ed, cx| {
-                                                        ed.set_content(text, true, cx);
-                                                        ed.focus(window, cx);
-                                                    });
-                                                    app.show_toast("Restored deleted note");
-                                                    cx.notify();
-                                                }
+                                                app.restore_last_deleted_note(window, cx);
                                             });
                                         }
                                     }),
@@ -3802,7 +4914,6 @@ impl RapidNotesApp {
                         .child(
                             GlassIconButton::new("nav_del", GlassIconKind::Trash, p)
                                 .size(BOTTOM_BAR_BUTTON_SIZE)
-                                .alpha(bottom_alpha)
                                 .tooltip(format!(
                                     "Delete Note ({})",
                                     self.config.keybinds.delete_note
@@ -3816,8 +4927,9 @@ impl RapidNotesApp {
                                     }
                                 }),
                         ),
-                )
-            });
+                ),
+            )
+        });
 
         let resize_grip = div()
             .id("rn_resize_grip")
@@ -3832,47 +4944,65 @@ impl RapidNotesApp {
                     this.resizing_drag = true;
                     this.resize_start_cursor = ev.position;
                     this.resize_start_size = this.editor_logical_size();
+                    this.clear_all_chrome_overlay_backdrops();
+                    this.hide_all_editor_overlays();
                 }),
             );
 
-        div()
-            .relative()
-            .size_full()
+        self.schedule_editor_overlay_sync(window, cx);
+
+        let note_body = div()
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .child(top_bar)
+            .when(docked, |el| {
+                el.flex_1()
+                    .min_h_0()
+                    .px(px(NOTE_CONTENT_PADDING))
+                    .py(px(4.0))
+            })
+            .when(!docked, |el| el.size_full().p(px(NOTE_CONTENT_PADDING)))
+            .when_some(search_strip, |el, s| el.child(s))
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .px(px(16.0))
-                    .py(px(4.0))
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .when_some(search_strip, |el, s| el.child(s))
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .left(px(slide_x))
-                            .child(self.editor.clone()),
-                    ),
-            )
-            .child(bottom_bar)
-            .child(resize_grip)
-            .into_any_element()
+                    .left(px(slide_x))
+                    .child(self.editor.clone()),
+            );
+
+        if docked {
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .when_some(top_bar, |el, bar| el.child(bar))
+                .child(note_body)
+                .when_some(bottom_bar, |el, bar| el.child(bar))
+                .child(resize_grip)
+                .into_any_element()
+        } else {
+            div()
+                .relative()
+                .size_full()
+                .child(note_body)
+                .when_some(top_bar, |el, bar| el.child(bar))
+                .when_some(bottom_bar, |el, bar| el.child(bar))
+                .child(resize_grip)
+                .into_any_element()
+        }
     }
 
-    fn ensure_grid_preview_cache(&mut self, palette: &gpui_glass_ui::GlassPalette, max_lines: usize) {
+    fn ensure_grid_preview_cache(&mut self) {
+        let card_h = self.glance_card_size_logical[1].max(160.0);
         let desired_key = GridPreviewCacheKey {
             notes_version: self.notes_version,
-            font_family: self.config.editor_font.clone(),
-            font_size_bits: self.config.editor_font_size.to_bits(),
+            theme_version: self.theme_version,
             markdown_highlighting: self.config.markdown_highlighting,
-            is_light: palette.is_light,
-            max_lines,
+            windows_is_light: self.windows_is_light,
+            card_h_bits: card_h.to_bits(),
         };
         if self.grid_preview_cache_key.as_ref() == Some(&desired_key) {
             return;
@@ -3885,13 +5015,26 @@ impl RapidNotesApp {
             let lines = if is_empty {
                 Vec::new()
             } else {
+                let note_style = self.config.effective_glass_style_for_note(
+                    Some(note.filename.as_str()),
+                    self.windows_is_light,
+                );
+                let note_palette = note_style.palette();
+                let note_font = self
+                    .config
+                    .effective_editor_font_for_note(Some(note.filename.as_str()));
+                let note_font_size = self
+                    .config
+                    .effective_editor_font_size_for_note(Some(note.filename.as_str()));
+                let max_lines =
+                    ((card_h / (note_font_size * 1.2)).ceil() as usize).clamp(12, 80);
                 let raw_lines = note.preview_lines(max_lines);
                 let joined = raw_lines.join("\n");
                 let styled = build_markdown_lines(
                     &joined,
-                    &self.config.editor_font,
-                    self.config.editor_font_size,
-                    palette,
+                    note_font,
+                    note_font_size,
+                    &note_palette,
                     self.config.markdown_highlighting,
                 );
                 raw_lines
@@ -3913,16 +5056,13 @@ impl RapidNotesApp {
 
     fn render_grid_view(
         &mut self,
-        style: &GlassStyle,
+        _style: &GlassStyle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let card_h = self.glance_card_size_logical[1].max(160.0);
-        let max_lines =
-            ((card_h / (self.config.editor_font_size * 1.2)).ceil() as usize).clamp(12, 80);
-        self.ensure_grid_preview_cache(&style.palette(), max_lines);
+        self.ensure_grid_preview_cache();
 
-        let state = self.build_glance_card_state(self.glance_main_card_idx, style);
+        let state = self.build_glance_card_state(self.glance_main_card_idx);
         let entity = cx.entity().clone();
         let main_win = window.window_handle();
         let on_action: Rc<dyn Fn(GlanceAction, &mut App)> =
@@ -3951,9 +5091,11 @@ impl RapidNotesApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_grid_card_motion, Duration, GridAnimPhase, GridCloseAction, GridLayout,
-        RapidNotesApp, GRID_CARD_GAP, GRID_FLYOUT_CLOSE_SECS, GRID_FLYOUT_MAX_STAGGER_SECS,
-        GRID_FLYOUT_OPEN_SECS, GRID_OUTER_PAD,
+        chrome_overlay_colors, chrome_overlay_tint_rgb, compute_chrome_hover,
+        compute_chrome_strip_capture_rects, compute_grid_card_motion, Duration, GlassStyle,
+        GlassTintPreset, GridAnimPhase, GridCloseAction, GridLayout, RapidNotesApp,
+        BOTTOM_BAR_HEIGHT, GRID_CARD_GAP, GRID_FLYOUT_CLOSE_SECS, GRID_FLYOUT_MAX_STAGGER_SECS,
+        GRID_FLYOUT_OPEN_SECS, GRID_OUTER_PAD, TOP_BAR_HEIGHT,
     };
     use std::time::Instant;
 
@@ -4273,5 +5415,85 @@ mod tests {
             None,
             Some(300),
         ));
+    }
+
+    #[test]
+    fn test_compute_chrome_hover_edge_trigger_hysteresis_and_bounds() {
+        let h = 440.0;
+        // Hidden initially: only triggers in the edge padding strip.
+        assert_eq!(compute_chrome_hover(8.0, h, false, false), (true, false));
+        assert_eq!(compute_chrome_hover(16.0, h, false, false), (true, false));
+        // Line 1 / interior text area does not accidentally open top bar.
+        assert_eq!(compute_chrome_hover(24.0, h, false, false), (false, false));
+        assert_eq!(compute_chrome_hover(220.0, h, false, false), (false, false));
+        // Last line area does not accidentally open bottom bar; bottom edge strip does.
+        assert_eq!(compute_chrome_hover(h - 24.0, h, false, false), (false, false));
+        assert_eq!(compute_chrome_hover(h - 16.0, h, false, false), (false, true));
+        assert_eq!(compute_chrome_hover(h, h, false, false), (false, true));
+
+        // Hysteresis keeps open across full overlay height + 4px margin once open.
+        assert_eq!(
+            compute_chrome_hover(TOP_BAR_HEIGHT + 4.0, h, true, false),
+            (true, false)
+        );
+        assert_eq!(
+            compute_chrome_hover(TOP_BAR_HEIGHT + 5.0, h, true, false),
+            (false, false)
+        );
+        assert_eq!(
+            compute_chrome_hover(h - BOTTOM_BAR_HEIGHT - 4.0, h, false, true),
+            (false, true)
+        );
+        assert_eq!(
+            compute_chrome_hover(h - BOTTOM_BAR_HEIGHT - 5.0, h, false, true),
+            (false, false)
+        );
+
+        // Out-of-bounds pointer exits both.
+        assert_eq!(compute_chrome_hover(-1.0, h, true, false), (false, false));
+        assert_eq!(compute_chrome_hover(h + 1.0, h, false, true), (false, false));
+
+        // Tiny viewport prevents both bars from claiming active simultaneously.
+        let tiny_h = 80.0;
+        assert_eq!(compute_chrome_hover(10.0, tiny_h, true, true), (true, false));
+        assert_eq!(compute_chrome_hover(70.0, tiny_h, true, true), (false, true));
+    }
+
+    #[test]
+    fn test_chrome_overlay_colors_tint_and_alpha() {
+        let dark = GlassStyle::new(GlassTintPreset::Dark, 0.72, false);
+        let [dr, dg, db] = chrome_overlay_tint_rgb(&dark);
+        assert_eq!((dr, dg, db), (28, 28, 28));
+        let (dark_wash, dark_fallback, dark_border) = chrome_overlay_colors(&dark);
+        assert!(dark_wash.a > 0.30 && dark_wash.a < 0.50);
+        assert!(dark_fallback.a > 0.70 && dark_fallback.a < 0.85);
+        assert!(dark_border.a > 0.15 && dark_border.a < 0.30);
+
+        let light = GlassStyle::new(GlassTintPreset::Light, 0.72, true);
+        let [lr, lg, lb] = chrome_overlay_tint_rgb(&light);
+        assert_eq!((lr, lg, lb), (246, 246, 246));
+        let (light_wash, light_fallback, light_border) = chrome_overlay_colors(&light);
+        assert!(light_wash.a > 0.30 && light_wash.a < 0.50);
+        assert!(light_fallback.a > 0.70 && light_fallback.a < 0.85);
+        assert!(light_border.a > 0.10 && light_border.a < 0.25);
+        assert_ne!(dark_wash, light_wash);
+
+        let custom = GlassStyle::new(GlassTintPreset::Dark, 0.72, false)
+            .with_custom_tint_rgb(Some([40, 120, 80]));
+        assert_eq!(chrome_overlay_tint_rgb(&custom), [40, 120, 80]);
+    }
+
+    #[test]
+    fn test_compute_chrome_strip_capture_rects_inset_and_bleed() {
+        let win_rect = [100, 200, 700, 640];
+        let (top_cap, top_crop) = compute_chrome_strip_capture_rects(win_rect, true, 44.0, 1.0);
+        assert_eq!(top_crop, [103, 203, 697, 244]);
+        assert_eq!(top_cap, [103, 203, 697, 256]);
+        assert!(top_cap[3] > top_crop[3] && top_cap[3] < win_rect[3]);
+
+        let (bot_cap, bot_crop) = compute_chrome_strip_capture_rects(win_rect, false, 42.0, 1.5);
+        assert_eq!(bot_crop, [105, 577, 695, 635]);
+        assert_eq!(bot_cap, [105, 559, 695, 635]);
+        assert!(bot_cap[1] < bot_crop[1] && bot_cap[1] > win_rect[1]);
     }
 }
