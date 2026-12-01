@@ -18,7 +18,7 @@ use glance_view::{
     render_glance_card_surface, GlanceAction, GlanceBackdropView, GlanceCardKind, GlanceCardState,
     GlanceCardWindowView,
 };
-use format_panel::{SELECTION_PANEL_HEIGHT, SELECTION_PANEL_WIDTH};
+use format_panel::{ContextMenuKeybinds, CONTEXT_MENU_HEIGHT, CONTEXT_MENU_WIDTH};
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
     Focusable, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
@@ -27,12 +27,12 @@ use gpui::{
     WindowControlArea, WindowHandle, canvas, div, point, prelude::FluentBuilder as _, px, size,
 };
 use gpui_glass_ui::{
-    batch_move_windows_px, capture_blurred_region_image, configure_no_activate_overlay_window,
-    configure_tray_only_window, extract_hwnd, flush_dwm, focus_window,
-    get_cursor_monitor_work_area_px, get_cursor_pos_px, get_foreground_hwnd,
+    batch_move_windows_px, capture_blurred_region_image, clamp_popup_pos_to_monitor_px,
+    configure_no_activate_overlay_window, configure_tray_only_window, extract_hwnd, flush_dwm,
+    focus_window, get_cursor_monitor_work_area_px, get_cursor_pos_px, get_foreground_hwnd,
     get_monitor_full_rect_for_hwnd, get_monitor_work_area_for_hwnd,
-    get_primary_monitor_work_area_px, get_window_pos_px, get_window_rect_px,
-    glass_overlay_window_options, glass_surface_container, glass_window_options, hide_window,
+    get_primary_monitor_work_area_px, get_window_frame_overhead_px, get_window_pos_px,
+    get_window_rect_px, glass_overlay_window_options, glass_surface_container, glass_window_options, hide_window,
     is_pos_on_any_monitor, is_window_foreground, is_windows_light_theme,
     position_window_px_no_activate, prepare_window_cloaked_at_px, register_glass_fonts,
     resize_window_px, resolve_window_pos_in_work_area, rgba_u8, set_window_always_on_top,
@@ -49,7 +49,7 @@ use keybinds::{
 };
 use markdown::{build_markdown_lines, StyledMarkdownLine};
 use notes::{format_relative_time, word_and_char_count, NoteStore};
-use overlay_windows::{FormatPanelOverlayState, FormatPanelOverlayView};
+use overlay_windows::{ContextMenuOverlayState, ContextMenuOverlayView};
 use settings_view::{
     NoteAppearanceAction, NoteAppearanceSharedState, NoteAppearanceWindowView, RecordingTarget,
     SettingsAction, SettingsSharedState, SettingsTab, SettingsWindowView,
@@ -415,8 +415,7 @@ struct RapidNotesApp {
     top_overlay_backdrop: Option<ChromeOverlayBackdrop>,
     bottom_overlay_backdrop: Option<ChromeOverlayBackdrop>,
     stale_overlay_backdrops: Vec<Arc<RenderImage>>,
-    format_overlay: Option<NativeOverlayEntry<FormatPanelOverlayView>>,
-    overlays_sync_scheduled: bool,
+    context_menu_overlay: Option<NativeOverlayEntry<ContextMenuOverlayView>>,
 
     // Resize grip state
     resizing_drag: bool,
@@ -510,9 +509,11 @@ impl RapidNotesApp {
             .unwrap_or_default();
 
         let self_entity = cx.entity().clone();
+        let main_win_handle = window.window_handle();
         let editor = cx.new(|cx| {
             let entity_for_change = self_entity.clone();
             let entity_for_math = self_entity.clone();
+            let entity_for_ctx_menu = self_entity.clone();
             MarkdownEditor::new(
                 initial_content,
                 palette,
@@ -523,19 +524,23 @@ impl RapidNotesApp {
                 config.keybinds.scroll_switch_modifier,
                 move |new_text, _window, cx| {
                     entity_for_change.update(cx, |app, cx| {
-                        if let Some(note) = app.notes.active_note_mut() {
-                            note.content = new_text.to_string();
-                            note.dirty = true;
-                            app.notes_dirty_since = Some(Instant::now());
-                            app.notes_version = app.notes_version.wrapping_add(1);
-                            cx.notify();
-                        }
+                        app.sync_active_note_content_from_editor(new_text, cx);
                     });
                 },
                 move |copied_val, _window, cx| {
                     entity_for_math.update(cx, |app, cx| {
                         app.show_toast(format!("Copied {copied_val}"));
                         cx.notify();
+                    });
+                },
+                move |click_pos, _window, cx| {
+                    let entity = entity_for_ctx_menu.clone();
+                    cx.defer(move |cx| {
+                        let _ = main_win_handle.update(cx, |_, win, cx| {
+                            entity.update(cx, |app, cx| {
+                                app.open_editor_context_menu(click_pos, win, cx);
+                            });
+                        });
                     });
                 },
                 cx,
@@ -623,8 +628,7 @@ impl RapidNotesApp {
             top_overlay_backdrop: None,
             bottom_overlay_backdrop: None,
             stale_overlay_backdrops: Vec::new(),
-            format_overlay: None,
-            overlays_sync_scheduled: false,
+            context_menu_overlay: None,
             resizing_drag: false,
             resize_start_cursor: point(px(0.0), px(0.0)),
             resize_start_size: editor_size,
@@ -680,7 +684,7 @@ impl RapidNotesApp {
                         Some(Duration::from_millis(16))
                     } else if app.can_prewarm_glance_pool() {
                         Some(GLANCE_PREWARM_INTERVAL)
-                    } else if app.top_hovered || app.bottom_hovered {
+                    } else if app.top_hovered || app.bottom_hovered || app.is_context_menu_open() {
                         Some(Duration::from_millis(60))
                     } else if !app.window_hidden
                         || app.notes_dirty_since.is_some()
@@ -740,7 +744,7 @@ impl RapidNotesApp {
     }
 
     fn has_overlay_warmup(&self) -> bool {
-        self.format_overlay
+        self.context_menu_overlay
             .as_ref()
             .is_some_and(|o| o.visible && o.warmup_frames > 0)
     }
@@ -748,7 +752,7 @@ impl RapidNotesApp {
     fn owns_hwnd(&self, raw: isize) -> bool {
         self.hwnd == Some(raw)
             || self
-                .format_overlay
+                .context_menu_overlay
                 .as_ref()
                 .is_some_and(|o| o.hwnd == Some(raw))
             || self
@@ -1097,6 +1101,16 @@ impl RapidNotesApp {
 
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn sync_active_note_content_from_editor(&mut self, new_text: &str, cx: &mut Context<Self>) {
+        if let Some(note) = self.notes.active_note_mut() {
+            note.content = new_text.to_string();
+            note.dirty = true;
+            self.notes_dirty_since = Some(Instant::now());
+            self.notes_version = self.notes_version.wrapping_add(1);
+            cx.notify();
+        }
     }
 
     fn sync_config_note_metadata(&mut self) {
@@ -2331,7 +2345,7 @@ impl RapidNotesApp {
         if let Some(ref b) = self.glance_backdrop_window {
             set_window_always_on_top(b.hwnd, enabled);
         }
-        if let Some(ref mut ov) = self.format_overlay {
+        if let Some(ref mut ov) = self.context_menu_overlay {
             set_window_always_on_top(ov.hwnd, enabled);
             ov.synced_always_on_top = enabled;
         }
@@ -3031,6 +3045,7 @@ impl RapidNotesApp {
     }
 
     fn create_and_focus_new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_context_menu();
         if self.view_mode == ViewMode::Grid {
             let new_card_idx = self.notes.notes.len();
             self.begin_exit_grid_mode(true, new_card_idx, GridCloseAction::CreateNewNote, window, cx);
@@ -3070,6 +3085,7 @@ impl RapidNotesApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.hide_context_menu();
         if self.notes.switch_to(idx, self.config.auto_delete_empty) {
             self.notes_version = self.notes_version.wrapping_add(1);
             self.sync_config_note_metadata();
@@ -3105,6 +3121,7 @@ impl RapidNotesApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.hide_context_menu();
         let prev = self.notes.active_idx;
         if let Some(new_idx) = self.notes.step_note(delta, self.config.auto_delete_empty) {
             self.notes_version = self.notes_version.wrapping_add(1);
@@ -3134,6 +3151,7 @@ impl RapidNotesApp {
     }
 
     fn delete_note_at(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_context_menu();
         let deleted_filename = self.notes.notes.get(idx).map(|n| n.filename.clone());
         if self.notes.delete_note(idx) {
             self.last_deleted_theme = deleted_filename.and_then(|name| {
@@ -3407,6 +3425,13 @@ impl RapidNotesApp {
                 self.hide_to_tray(window, cx);
                 return;
             }
+            if self.is_context_menu_open() && self.hwnd.is_some() {
+                let ov_hwnd = self.context_menu_overlay.as_ref().and_then(|o| o.hwnd);
+                let fg = get_foreground_hwnd();
+                if fg != self.hwnd && (ov_hwnd.is_none() || fg != ov_hwnd) {
+                    self.hide_context_menu();
+                }
+            }
         }
 
         if !self.window_hidden
@@ -3425,7 +3450,7 @@ impl RapidNotesApp {
                 if changed {
                     self.last_observed_pos_px = Some(pos_px);
                     self.pos_dirty_since = Some(Instant::now());
-                    self.schedule_editor_overlay_sync(window, cx);
+                    self.hide_context_menu();
                 }
             }
         }
@@ -3529,8 +3554,10 @@ impl RapidNotesApp {
             }
             InAppAction::ToggleChecklist => {
                 if self.view_mode == ViewMode::Editor {
-                    self.editor
+                    let updated = self
+                        .editor
                         .update(cx, |ed, cx| ed.toggle_checklist_at_cursor(window, cx));
+                    self.sync_active_note_content_from_editor(&updated, cx);
                 }
             }
             InAppAction::SearchNotes => {
@@ -3552,8 +3579,10 @@ impl RapidNotesApp {
                         InAppAction::FormatItalic => "*",
                         _ => "`",
                     };
-                    self.editor
+                    let updated = self
+                        .editor
                         .update(cx, |ed, cx| ed.wrap_selection(delim, window, cx));
+                    self.sync_active_note_content_from_editor(&updated, cx);
                 }
             }
         }
@@ -3783,6 +3812,13 @@ impl RapidNotesApp {
         if self.window_hidden || self.recording_target.is_some() {
             return;
         }
+        if self.is_context_menu_open() {
+            self.hide_context_menu();
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+                return;
+            }
+        }
         if self.view_mode == ViewMode::Grid {
             if self.handle_grid_keystroke(&event.keystroke, window, cx) {
                 cx.stop_propagation();
@@ -3801,6 +3837,7 @@ impl RapidNotesApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.hide_context_menu();
         if self.window_hidden || self.recording_target.is_some() {
             self.scroll_note_switcher.reset();
             return;
@@ -4009,6 +4046,17 @@ impl Render for RapidNotesApp {
         root.relative()
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::on_key_down))
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                if ev.button != MouseButton::Right {
+                    this.hide_context_menu();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseDownEvent, _, _| {
+                    this.hide_context_menu();
+                }),
+            )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if this.resizing_drag {
                     let dx = f32::from(ev.position.x - this.resize_start_cursor.x);
@@ -4121,12 +4169,22 @@ impl RapidNotesApp {
         }
     }
 
+    fn is_context_menu_open(&self) -> bool {
+        self.context_menu_overlay
+            .as_ref()
+            .is_some_and(|ov| ov.visible)
+    }
+
+    fn hide_context_menu(&mut self) {
+        Self::hide_overlay_entry(&mut self.context_menu_overlay);
+    }
+
     fn hide_all_editor_overlays(&mut self) {
-        Self::hide_overlay_entry(&mut self.format_overlay);
+        self.hide_context_menu();
     }
 
     fn close_all_editor_overlays(&mut self, cx: &mut App) {
-        Self::close_overlay_entry(&mut self.format_overlay, cx);
+        Self::close_overlay_entry(&mut self.context_menu_overlay, cx);
     }
 
     fn step_overlay_entry_warmup<V: 'static>(entry: &mut Option<NativeOverlayEntry<V>>) {
@@ -4145,7 +4203,7 @@ impl RapidNotesApp {
     }
 
     fn step_overlay_warmups(&mut self) {
-        Self::step_overlay_entry_warmup(&mut self.format_overlay);
+        Self::step_overlay_entry_warmup(&mut self.context_menu_overlay);
     }
 
     fn clear_chrome_overlay_backdrop(&mut self, is_top: bool) {
@@ -4275,29 +4333,10 @@ impl RapidNotesApp {
         }
     }
 
-    fn schedule_editor_overlay_sync(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.overlays_sync_scheduled {
-            return;
-        }
-        self.overlays_sync_scheduled = true;
-        let entity = cx.entity().downgrade();
-        let main_win = window.window_handle();
-        cx.defer(move |cx| {
-            let _ = main_win.update(cx, |_, win, cx| {
-                let _ = entity.update(cx, |app, cx| {
-                    app.overlays_sync_scheduled = false;
-                    app.sync_editor_overlays(win, cx);
-                });
-            });
-        });
-    }
-
     fn apply_overlay_geometry<V: 'static>(
         entry: &mut NativeOverlayEntry<V>,
         pos_px: [i32; 2],
         size_px: [i32; 2],
-        logical_w: f32,
-        logical_h: f32,
         always_on_top: bool,
         is_light: bool,
         cx: &mut Context<Self>,
@@ -4317,76 +4356,77 @@ impl RapidNotesApp {
             set_window_cloaked(entry.hwnd, true);
             show_overlay_window_px_no_activate(entry.hwnd, pos_px, size_px, always_on_top);
             entry.last_rect_px = Some((pos_px, size_px));
-            let _ = entry.handle.update(cx, |_, win, _| {
-                win.resize(size(px(logical_w), px(logical_h)));
+            let _ = entry.handle.update(cx, |_, win, cx| {
+                win.bounds_changed(cx);
             });
             cx.notify();
         } else if entry.last_rect_px != Some((pos_px, size_px)) {
             show_overlay_window_px_no_activate(entry.hwnd, pos_px, size_px, always_on_top);
             entry.last_rect_px = Some((pos_px, size_px));
-            let _ = entry.handle.update(cx, |_, win, _| {
-                win.resize(size(px(logical_w), px(logical_h)));
+            let _ = entry.handle.update(cx, |_, win, cx| {
+                win.bounds_changed(cx);
             });
         }
     }
 
-    fn sync_editor_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_editor_context_menu(
+        &mut self,
+        click_pos: Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.view_mode != ViewMode::Editor
             || self.window_hidden
             || self.uncloak_frames_remaining > 0
             || self.resizing_drag
             || self.slide_started_at.is_some()
         {
-            self.hide_all_editor_overlays();
             return;
         }
 
-        let Some(info) = self.editor.read(cx).selection_overlay_info(window) else {
-            Self::hide_overlay_entry(&mut self.format_overlay);
-            return;
+        let (has_selection, format_state) = {
+            let ed = self.editor.read(cx);
+            (ed.has_selection(), ed.current_selection_format_state())
         };
-
-        let Some(rect_px) = get_window_rect_px(self.hwnd) else {
-            self.hide_all_editor_overlays();
-            return;
-        };
+        let can_paste = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some();
 
         let scale = window.scale_factor().max(1.0);
         let glass_style = self.current_glass_style();
         let is_light = glass_style.is_light();
         let always_on_top = self.config.always_on_top;
 
-        let fmt_state = FormatPanelOverlayState {
+        let menu_state = ContextMenuOverlayState {
             glass_style,
-            format_state: info.format_state,
+            format_state,
+            has_selection,
+            can_paste,
+            keybinds: ContextMenuKeybinds::from_keybinds(&self.config.keybinds),
         };
-        let fmt_size_px = [
-            (SELECTION_PANEL_WIDTH * scale).round() as i32,
-            (SELECTION_PANEL_HEIGHT * scale).round() as i32,
+        let client_size_px = [
+            (CONTEXT_MENU_WIDTH * scale).round() as i32,
+            (CONTEXT_MENU_HEIGHT * scale).round() as i32,
         ];
-        let raw_pos_px = [
-            rect_px[0] + (info.window_pos.0 * scale).round() as i32,
-            rect_px[1] + (info.window_pos.1 * scale).round() as i32,
-        ];
-        let work_rect =
-            get_monitor_work_area_for_hwnd(self.hwnd, Some([rect_px[0], rect_px[1]]));
-        let fmt_pos_px = [
-            raw_pos_px[0].clamp(
-                work_rect[0] + 4,
-                (work_rect[2] - fmt_size_px[0] - 4).max(work_rect[0] + 4),
-            ),
-            raw_pos_px[1].clamp(
-                work_rect[1] + 4,
-                (work_rect[3] - fmt_size_px[1] - 4).max(work_rect[1] + 4),
-            ),
-        ];
+        let anchor_px = get_cursor_pos_px()
+            .or_else(|| {
+                get_window_rect_px(self.hwnd).map(|rect_px| {
+                    [
+                        rect_px[0] + (f32::from(click_pos.x) * scale).round() as i32,
+                        rect_px[1] + (f32::from(click_pos.y) * scale).round() as i32,
+                    ]
+                })
+            })
+            .unwrap_or([240, 180]);
 
-        if self.format_overlay.is_none() {
+        if self.context_menu_overlay.is_none() {
             let main_entity = cx.entity().downgrade();
+            let editor_entity = self.editor.downgrade();
             let main_win = window.window_handle();
             let opts = glass_overlay_window_options(
-                "Rapid Notes Format Overlay",
-                size(px(SELECTION_PANEL_WIDTH), px(SELECTION_PANEL_HEIGHT)),
+                "Rapid Notes Context Menu",
+                size(px(CONTEXT_MENU_WIDTH), px(CONTEXT_MENU_HEIGHT)),
             );
             let mut created_hwnd = None;
             let mut created_entity = None;
@@ -4400,15 +4440,17 @@ impl RapidNotesApp {
                 hide_window(ov_hwnd);
 
                 let view = cx.new(|_| {
-                    FormatPanelOverlayView::new(fmt_state, move |action, cx| {
+                    ContextMenuOverlayView::new(menu_state, move |action, cx| {
                         let main_entity = main_entity.clone();
-                        let main_win = main_win;
+                        let editor_entity = editor_entity.clone();
                         cx.defer(move |cx| {
+                            let _ = main_entity.update(cx, |app, cx| {
+                                app.hide_context_menu();
+                                cx.notify();
+                            });
                             let _ = main_win.update(cx, |_, win, cx| {
-                                let _ = main_entity.update(cx, |app, cx| {
-                                    app.editor.update(cx, |ed, cx| {
-                                        ed.apply_format_panel_action(action, win, cx);
-                                    });
+                                let _ = editor_entity.update(cx, |ed, cx| {
+                                    ed.apply_context_menu_action(action, win, cx);
                                 });
                             });
                         });
@@ -4418,7 +4460,7 @@ impl RapidNotesApp {
                 view
             }) && let Some(entity) = created_entity
             {
-                self.format_overlay = Some(NativeOverlayEntry {
+                self.context_menu_overlay = Some(NativeOverlayEntry {
                     handle,
                     entity,
                     hwnd: created_hwnd,
@@ -4430,31 +4472,37 @@ impl RapidNotesApp {
                     synced_always_on_top: always_on_top,
                 });
             }
-        } else if let Some(ref ov) = self.format_overlay {
+        } else if let Some(ref ov) = self.context_menu_overlay {
             let _ = ov.entity.update(cx, |view, cx| {
-                view.update_state(fmt_state, cx);
+                view.update_state(menu_state, cx);
             });
         }
 
-        if let Some(mut entry) = self.format_overlay.take() {
+        if let Some(mut entry) = self.context_menu_overlay.take() {
+            let frame_overhead = get_window_frame_overhead_px(entry.hwnd);
+            let outer_size_px = [
+                client_size_px[0] + frame_overhead[0],
+                client_size_px[1] + frame_overhead[1],
+            ];
+            let pos_px =
+                clamp_popup_pos_to_monitor_px(anchor_px, outer_size_px[0], outer_size_px[1]);
             Self::apply_overlay_geometry(
                 &mut entry,
-                fmt_pos_px,
-                fmt_size_px,
-                SELECTION_PANEL_WIDTH,
-                SELECTION_PANEL_HEIGHT,
+                pos_px,
+                outer_size_px,
                 always_on_top,
                 is_light,
                 cx,
             );
-            self.format_overlay = Some(entry);
+            self.context_menu_overlay = Some(entry);
+            self.wake_state.wake();
         }
     }
 
     fn render_editor_view(
         &mut self,
         style: &GlassStyle,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = style.palette();
@@ -4948,8 +4996,6 @@ impl RapidNotesApp {
                     this.hide_all_editor_overlays();
                 }),
             );
-
-        self.schedule_editor_overlay_sync(window, cx);
 
         let note_body = div()
             .overflow_hidden()

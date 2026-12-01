@@ -1,7 +1,5 @@
 use crate::config::ScrollModifier;
-use crate::format_panel::{
-    compute_selection_panel_pos, FormatPanelAction, SELECTION_PANEL_HEIGHT, SELECTION_PANEL_WIDTH,
-};
+use crate::format_panel::{EditorContextAction, FormatPanelAction};
 use crate::markdown::{
     build_markdown_lines, detect_selection_formats, find_checklist_boxes,
     handle_double_space_sublist, handle_smart_enter, indent_lines, is_list_or_checklist_line,
@@ -331,12 +329,6 @@ fn move_lines_in_text(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SelectionOverlayInfo {
-    pub window_pos: (f32, f32),
-    pub format_state: SelectionFormatState,
-}
-
 #[derive(Clone)]
 struct ChecklistOverlay {
     span: ChecklistBoxSpan,
@@ -382,6 +374,7 @@ pub struct MarkdownEditor {
 
     on_change: Rc<dyn Fn(&str, &mut Window, &mut App)>,
     on_copy_math: Rc<dyn Fn(String, &mut Window, &mut App)>,
+    on_context_menu: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>,
 }
 
 impl MarkdownEditor {
@@ -396,6 +389,7 @@ impl MarkdownEditor {
         scroll_modifier: ScrollModifier,
         on_change: impl Fn(&str, &mut Window, &mut App) + 'static,
         on_copy_math: impl Fn(String, &mut Window, &mut App) + 'static,
+        on_context_menu: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -426,6 +420,7 @@ impl MarkdownEditor {
             scroll_modifier,
             on_change: Rc::new(on_change),
             on_copy_math: Rc::new(on_copy_math),
+            on_context_menu: Rc::new(on_context_menu),
         }
     }
 
@@ -496,7 +491,11 @@ impl MarkdownEditor {
         self.is_selecting
     }
 
-    pub fn toggle_checklist_at_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_checklist_at_cursor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
         self.push_undo();
         let cursor_char = self.byte_to_char(self.cursor_offset());
         let new_char = toggle_checklist_at_cursor(&mut self.content, cursor_char);
@@ -505,53 +504,92 @@ impl MarkdownEditor {
         self.selected_range = new_byte..new_byte;
         self.selection_reversed = false;
         self.preferred_x = None;
-        (self.on_change)(&self.content, window, cx);
+        window.notify_text_input_changed(&self.focus_handle);
+        window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
+        self.content.clone()
     }
 
-    pub fn wrap_selection(&mut self, delim: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn wrap_selection(
+        &mut self,
+        delim: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
         match delim {
-            "**" => self.apply_inline_format(InlineFormat::Bold, window, cx),
-            "*" => self.apply_inline_format(InlineFormat::Italic, window, cx),
-            "~~" => self.apply_inline_format(InlineFormat::Strikethrough, window, cx),
-            "`" => self.apply_inline_format(InlineFormat::InlineCode, window, cx),
+            "**" => self.apply_inline_format(InlineFormat::Bold, false, window, cx),
+            "*" => self.apply_inline_format(InlineFormat::Italic, false, window, cx),
+            "~~" => self.apply_inline_format(InlineFormat::Strikethrough, false, window, cx),
+            "`" => self.apply_inline_format(InlineFormat::InlineCode, false, window, cx),
             _ => {
                 self.push_undo();
                 let a = self.byte_to_char(self.selected_range.start);
                 let b = self.byte_to_char(self.selected_range.end);
                 let (na, nb) = wrap_selection(&mut self.content, a, b, delim, delim);
-                self.mark_content_changed();
                 let ba = self.char_to_byte(na);
                 let bb = self.char_to_byte(nb);
-                self.selected_range = ba..bb;
-                self.selection_reversed = false;
-                self.preferred_x = None;
-                (self.on_change)(&self.content, window, cx);
-                cx.notify();
+                self.finish_format_edit(ba..bb, false, window, cx);
             }
         }
+        self.content.clone()
     }
 
-    pub fn apply_inline_format(
+    fn apply_inline_format(
         &mut self,
         format: InlineFormat,
+        notify_change: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.push_undo();
         let next_range = toggle_inline_format(&mut self.content, self.selected_range.clone(), format);
-        self.finish_format_edit(next_range, window, cx);
+        self.finish_format_edit(next_range, notify_change, window, cx);
     }
 
-    pub fn apply_block_format(
+    fn apply_block_format(
         &mut self,
         format: BlockFormat,
+        notify_change: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.push_undo();
         let next_range = toggle_block_format(&mut self.content, self.selected_range.clone(), format);
-        self.finish_format_edit(next_range, window, cx);
+        self.finish_format_edit(next_range, notify_change, window, cx);
+    }
+
+    pub fn has_selection(&self) -> bool {
+        !self.selected_range.is_empty()
+    }
+
+    pub fn current_selection_format_state(&self) -> SelectionFormatState {
+        detect_selection_formats(&self.content, self.selected_range.clone())
+    }
+
+    pub fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
+        let range = self.clamp_range_to_char_boundaries(self.selected_range.clone());
+        if range.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(self.content[range].to_string()));
+        true
+    }
+
+    pub fn cut_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.copy_selection(cx) {
+            return false;
+        }
+        self.replace_text_in_range(None, "", window, cx);
+        true
+    }
+
+    pub fn paste_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return false;
+        };
+        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.replace_text_in_range(None, &clean, window, cx);
+        true
     }
 
     pub fn apply_format_panel_action(
@@ -561,14 +599,38 @@ impl MarkdownEditor {
         cx: &mut Context<Self>,
     ) {
         match action {
-            FormatPanelAction::Inline(fmt) => self.apply_inline_format(fmt, window, cx),
-            FormatPanelAction::Block(fmt) => self.apply_block_format(fmt, window, cx),
+            FormatPanelAction::Inline(fmt) => self.apply_inline_format(fmt, true, window, cx),
+            FormatPanelAction::Block(fmt) => self.apply_block_format(fmt, true, window, cx),
+        }
+    }
+
+    pub fn apply_context_menu_action(
+        &mut self,
+        action: EditorContextAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        match action {
+            EditorContextAction::Copy => {
+                let _ = self.copy_selection(cx);
+            }
+            EditorContextAction::Cut => {
+                let _ = self.cut_selection(window, cx);
+            }
+            EditorContextAction::Paste => {
+                let _ = self.paste_from_clipboard(window, cx);
+            }
+            EditorContextAction::Format(fmt_action) => {
+                self.apply_format_panel_action(fmt_action, window, cx);
+            }
         }
     }
 
     fn finish_format_edit(
         &mut self,
         next_range: Range<usize>,
+        notify_change: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -581,7 +643,9 @@ impl MarkdownEditor {
         window.focus(&self.focus_handle, cx);
         window.notify_text_input_changed(&self.focus_handle);
         window.notify_text_selection_changed(&self.focus_handle);
-        (self.on_change)(&self.content, window, cx);
+        if notify_change {
+            (self.on_change)(&self.content, window, cx);
+        }
         cx.notify();
     }
 
@@ -961,6 +1025,22 @@ impl MarkdownEditor {
         }
     }
 
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.is_selecting = false;
+        window.focus(&self.focus_handle, cx);
+        if self.selected_range.is_empty() {
+            let idx = self.index_for_mouse_position(event.position);
+            self.move_to(idx, window, cx);
+        }
+        cx.stop_propagation();
+        (self.on_context_menu)(event.position, window, cx);
+    }
+
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -1061,31 +1141,17 @@ impl MarkdownEditor {
                     return;
                 }
                 "c" => {
-                    let range = self.clamp_range_to_char_boundaries(self.selected_range.clone());
-                    if !range.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(
-                            self.content[range].to_string(),
-                        ));
-                    }
+                    let _ = self.copy_selection(cx);
                     cx.stop_propagation();
                     return;
                 }
                 "x" => {
-                    let range = self.clamp_range_to_char_boundaries(self.selected_range.clone());
-                    if !range.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(
-                            self.content[range].to_string(),
-                        ));
-                        self.replace_text_in_range(None, "", window, cx);
-                    }
+                    let _ = self.cut_selection(window, cx);
                     cx.stop_propagation();
                     return;
                 }
                 "v" => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
-                        self.replace_text_in_range(None, &clean, window, cx);
-                    }
+                    let _ = self.paste_from_clipboard(window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -1312,110 +1378,6 @@ impl MarkdownEditor {
         cx.notify();
     }
 
-    fn selection_visual_bounds(&self, cache: &EditorLayoutCache) -> Option<(f32, f32, f32, f32)> {
-        if self.selected_range.is_empty() || cache.key.content_version != self.content_version {
-            return None;
-        }
-        let view_w = f32::from(self.last_bounds.size.width);
-        let view_h = f32::from(self.last_bounds.size.height);
-        if view_w <= 0.0 || view_h <= 0.0 {
-            return None;
-        }
-
-        let sel = self.clamp_range_to_char_boundaries(self.selected_range.clone());
-        let mut min_x = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut top_y = f32::INFINITY;
-        let mut bottom_y = f32::NEG_INFINITY;
-        let mut found = false;
-
-        for line in &cache.lines {
-            let rel_y = line.y_top - self.scroll_offset_y;
-            if rel_y + line.height < 0.0 || rel_y > view_h {
-                continue;
-            }
-            let lh = f32::from(line.line_height);
-            if sel.end <= line.byte_start || sel.start >= line.byte_end {
-                if sel.start <= line.byte_start && sel.end > line.byte_end {
-                    found = true;
-                    min_x = min_x.min(0.0);
-                    max_x = max_x.max(8.0);
-                    top_y = top_y.min(rel_y);
-                    bottom_y = bottom_y.max(rel_y + lh);
-                }
-                continue;
-            }
-
-            let line_len = line.byte_end.saturating_sub(line.byte_start);
-            let ls = sel.start.saturating_sub(line.byte_start).min(line_len);
-            let le = sel.end.saturating_sub(line.byte_start).min(line_len);
-            if let Some(ref w) = line.wrapped {
-                let p0 = w
-                    .position_for_index(ls, line.line_height)
-                    .unwrap_or_else(|| point(px(0.0), px(0.0)));
-                let p1 = w
-                    .position_for_index(le, line.line_height)
-                    .unwrap_or_else(|| point(w.width(), px(0.0)));
-                let y0 = f32::from(p0.y);
-                let y1 = f32::from(p1.y);
-                found = true;
-                if (y0 - y1).abs() < 1.0 {
-                    let x0 = f32::from(p0.x);
-                    let x1 = f32::from(p1.x).max(x0 + 4.0);
-                    min_x = min_x.min(x0);
-                    max_x = max_x.max(x1);
-                    top_y = top_y.min(rel_y + y0);
-                    bottom_y = bottom_y.max(rel_y + y0 + lh);
-                } else {
-                    let wrap_right = f32::from(w.width()).max(f32::from(p0.x) + 8.0);
-                    min_x = min_x.min(0.0);
-                    max_x = max_x.max(wrap_right).max(f32::from(p1.x).max(4.0));
-                    top_y = top_y.min(rel_y + y0);
-                    bottom_y = bottom_y.max(rel_y + y1 + lh);
-                }
-            }
-        }
-
-        if found {
-            Some((min_x, max_x, top_y, bottom_y))
-        } else {
-            None
-        }
-    }
-
-    /// Returns main-window logical coordinates and active formatting state for the floating
-    /// selection toolbar when text/rows are selected and the editor is focused.
-    pub fn selection_overlay_info(&self, window: &Window) -> Option<SelectionOverlayInfo> {
-        if !self.focus_handle.is_focused(window)
-            || self.selected_range.is_empty()
-            || self.is_selecting
-        {
-            return None;
-        }
-        let cache = self.layout_cache.as_ref()?;
-        let (min_x, max_x, top_y, bottom_y) = self.selection_visual_bounds(cache)?;
-        let view_w = f32::from(self.last_bounds.size.width);
-        let view_h = f32::from(self.last_bounds.size.height);
-        let local_pos = compute_selection_panel_pos(
-            min_x,
-            max_x,
-            top_y,
-            bottom_y,
-            view_w,
-            view_h,
-            SELECTION_PANEL_WIDTH,
-            SELECTION_PANEL_HEIGHT,
-        );
-        let window_pos = (
-            f32::from(self.last_bounds.left()) + local_pos.0,
-            f32::from(self.last_bounds.top()) + local_pos.1,
-        );
-        let format_state = detect_selection_formats(&self.content, self.selected_range.clone());
-        Some(SelectionOverlayInfo {
-            window_pos,
-            format_state,
-        })
-    }
 }
 
 impl Focusable for MarkdownEditor {
@@ -1658,6 +1620,7 @@ impl Render for MarkdownEditor {
             .cursor(CursorStyle::IBeam)
             .track_focus(&self.focus_handle)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -1817,9 +1780,8 @@ impl Element for MarkdownEditorElement {
                 .as_ref()
                 .filter(|c| c.key == desired_key)
                 .cloned();
-            let has_overlays = !ed.cached_checklists.is_empty()
-                || !ed.cached_math.is_empty()
-                || (!ed.selected_range.is_empty() && !ed.is_selecting);
+            let has_overlays =
+                !ed.cached_checklists.is_empty() || !ed.cached_math.is_empty();
             (
                 p,
                 ed.selected_range.clone(),
