@@ -10,6 +10,9 @@ pub use gpui_glass_ui::{
 };
 
 const CONFIG_FILE_NAME: &str = "rapid_notes_config.json";
+pub const DEFAULT_AUTO_CENTER_DELAY_SECS: u32 = 60;
+pub const MIN_AUTO_CENTER_DELAY_SECS: u32 = 5;
+pub const MAX_AUTO_CENTER_DELAY_SECS: u32 = 3600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ScrollModifier {
@@ -282,6 +285,8 @@ pub struct AppConfig {
     pub always_on_top: bool,
     pub start_hidden: bool,
     pub hide_on_focus_loss: bool,
+    pub auto_center_enabled: bool,
+    pub auto_center_delay_secs: u32,
     pub glass_tint_preset: GlassTintPreset,
     pub glass_tint_color: Option<[u8; 3]>,
     pub glass_tint_opacity: f32,
@@ -313,6 +318,8 @@ impl Default for AppConfig {
             always_on_top: false,
             start_hidden: false,
             hide_on_focus_loss: true,
+            auto_center_enabled: true,
+            auto_center_delay_secs: DEFAULT_AUTO_CENTER_DELAY_SECS,
             glass_tint_preset: GlassTintPreset::System,
             glass_tint_color: None,
             glass_tint_opacity: 0.56,
@@ -365,6 +372,9 @@ impl AppConfig {
     pub fn clamp_values(&mut self) {
         self.window_size[0] = self.window_size[0].clamp(340.0, 1400.0);
         self.window_size[1] = self.window_size[1].clamp(260.0, 1000.0);
+        self.auto_center_delay_secs = self
+            .auto_center_delay_secs
+            .clamp(MIN_AUTO_CENTER_DELAY_SECS, MAX_AUTO_CENTER_DELAY_SECS);
         self.glass_tint_opacity = self.glass_tint_opacity.clamp(0.05, 1.0);
         self.background_pattern_opacity = self
             .background_pattern_opacity
@@ -489,6 +499,8 @@ mod tests {
         assert_eq!(cfg.keybinds.toggle_grid_view, "Alt+A");
         assert_eq!(cfg.keybinds.scroll_switch_modifier, ScrollModifier::Alt);
         assert!(cfg.hide_on_focus_loss);
+        assert!(cfg.auto_center_enabled);
+        assert_eq!(cfg.auto_center_delay_secs, DEFAULT_AUTO_CENTER_DELAY_SECS);
         assert!(!cfg.always_on_top);
         assert_eq!(cfg.open_monitor, OpenMonitor::MainMonitor);
         assert_eq!(cfg.glass_tint_color, None);
@@ -502,6 +514,8 @@ mod tests {
         cfg.editor_font = "Consolas".to_string();
         cfg.editor_font_size = 18.0;
         cfg.open_monitor = OpenMonitor::MouseMonitor;
+        cfg.auto_center_enabled = false;
+        cfg.auto_center_delay_secs = 180;
         cfg.keybinds.toggle_grid_view = "Ctrl+G".to_string();
         cfg.glass_tint_opacity = 1.0;
         cfg.glass_tint_color = Some([28, 42, 64]);
@@ -512,12 +526,15 @@ mod tests {
         assert_eq!(cfg.glass_tint_opacity, 1.0);
         assert_eq!(cfg.background_pattern_opacity, 0.72);
         assert_eq!(cfg.background_pattern_grid_size, 36.0);
+        assert_eq!(cfg.auto_center_delay_secs, 180);
 
         let json = serde_json::to_string(&cfg).expect("serialize config");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize config");
         assert_eq!(parsed.editor_font, "Consolas");
         assert_eq!(parsed.editor_font_size, 18.0);
         assert_eq!(parsed.open_monitor, OpenMonitor::MouseMonitor);
+        assert!(!parsed.auto_center_enabled);
+        assert_eq!(parsed.auto_center_delay_secs, 180);
         assert_eq!(parsed.keybinds.toggle_grid_view, "Ctrl+G");
         assert_eq!(parsed.glass_tint_opacity, 1.0);
         assert_eq!(parsed.glass_tint_color, Some([28, 42, 64]));
@@ -526,12 +543,13 @@ mod tests {
         assert_eq!(parsed.background_pattern_grid_size, 36.0);
 
         let partial: AppConfig = serde_json::from_str(
-            r#"{"editor_font_size": 99.0, "glass_tint_opacity": 1.5, "background_pattern_opacity": 5.0, "background_pattern_grid_size": 2.0, "keybinds": {"toggle_preview": "Ctrl+Shift+P"}}"#,
+            r#"{"editor_font_size": 99.0, "auto_center_delay_secs": 99999, "glass_tint_opacity": 1.5, "background_pattern_opacity": 5.0, "background_pattern_grid_size": 2.0, "keybinds": {"toggle_preview": "Ctrl+Shift+P"}}"#,
         )
         .expect("partial json");
         let mut clamped = partial;
         clamped.clamp_values();
         assert_eq!(clamped.editor_font_size, 32.0);
+        assert_eq!(clamped.auto_center_delay_secs, MAX_AUTO_CENTER_DELAY_SECS);
         assert_eq!(clamped.glass_tint_opacity, 1.0);
         assert_eq!(clamped.glass_tint_color, None);
         assert_eq!(clamped.background_pattern, GlassBackgroundPattern::None);
@@ -545,8 +563,18 @@ mod tests {
         );
         assert_eq!(clamped.keybinds.global_toggle_app, "Win+Shift+A");
 
+        let mut below_min: AppConfig =
+            serde_json::from_str(r#"{"auto_center_delay_secs": 0}"#).expect("below min json");
+        below_min.clamp_values();
+        assert_eq!(below_min.auto_center_delay_secs, MIN_AUTO_CENTER_DELAY_SECS);
+
         let legacy_partial: AppConfig = serde_json::from_str(r#"{"editor_font_size": 14.0}"#)
             .expect("legacy partial json");
+        assert!(legacy_partial.auto_center_enabled);
+        assert_eq!(
+            legacy_partial.auto_center_delay_secs,
+            DEFAULT_AUTO_CENTER_DELAY_SECS
+        );
         assert_eq!(
             legacy_partial.background_pattern_opacity,
             DEFAULT_GLASS_PATTERN_OPACITY

@@ -20,28 +20,29 @@ use glance_view::{
 };
 use format_panel::{ContextMenuKeybinds, CONTEXT_MENU_HEIGHT, CONTEXT_MENU_WIDTH};
 use gpui::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Point, QuitMode, Render,
-    RenderImage, ScrollDelta, ScrollEvent, SharedString, Styled, WeakEntity, Window,
-    WindowControlArea, WindowHandle, canvas, div, point, prelude::FluentBuilder as _, px, size,
+    RenderImage, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
+    StyledText, TextRun, WeakEntity, Window, WindowControlArea, WindowHandle, canvas, div,
+    prelude::FluentBuilder as _, px, size,
 };
 use gpui_glass_ui::{
     batch_move_windows_px, capture_blurred_region_image, clamp_popup_pos_to_monitor_px,
-    configure_no_activate_overlay_window, configure_tray_only_window, extract_hwnd, flush_dwm,
-    focus_window, get_cursor_monitor_work_area_px, get_cursor_pos_px, get_foreground_hwnd,
-    get_monitor_full_rect_for_hwnd, get_monitor_work_area_for_hwnd,
+    configure_no_activate_overlay_window, configure_tray_only_window, editor_font, extract_hwnd,
+    flush_dwm, focus_window, get_cursor_monitor_work_area_px, get_cursor_pos_px,
+    get_foreground_hwnd, get_monitor_full_rect_for_hwnd, get_monitor_work_area_for_hwnd,
     get_primary_monitor_work_area_px, get_window_frame_overhead_px, get_window_pos_px,
-    get_window_rect_px, glass_overlay_window_options, glass_surface_container, glass_window_options, hide_window,
-    is_pos_on_any_monitor, is_window_foreground, is_windows_light_theme,
-    position_window_px_no_activate, prepare_window_cloaked_at_px, register_glass_fonts,
-    resize_window_px, resolve_window_pos_in_work_area, rgba_u8, set_window_always_on_top,
-    set_window_border_color, set_window_cloaked, set_window_pos_px_checked,
-    show_overlay_window_px_no_activate, show_window_at_px, show_window_to_front,
-    stack_windows_z_order, sync_window_blur, trim_process_working_set, ui_font,
-    unregister_raw_keyboard_input, wake_cloaked_window, BackgroundMode, GlassBackgroundPattern,
-    GlassButton, GlassIconButton, GlassIconKind, GlassPaginationDots, GlassStyle, GlassTextInput,
-    GlassTintPreset, GlassToastPill, GlassWindowBackdrop,
+    get_window_rect_px, glass_overlay_window_options, glass_surface_container,
+    glass_window_options, hide_window, is_pos_on_any_monitor, is_window_foreground,
+    is_windows_light_theme, position_window_px_no_activate, prepare_window_cloaked_at_px,
+    register_glass_fonts, resize_window_px, resolve_window_pos_in_work_area, rgba_u8,
+    set_window_always_on_top, set_window_border_color, set_window_cloaked,
+    set_window_pos_px_checked, show_overlay_window_px_no_activate, show_window_at_px,
+    show_window_to_front, stack_windows_z_order, sync_window_blur, trim_process_working_set,
+    ui_font, unregister_raw_keyboard_input, wake_cloaked_window, BackgroundMode,
+    GlassBackgroundPattern, GlassIcon, GlassIconButton, GlassIconKind, GlassStyle,
+    GlassTextInput, GlassTintPreset, GlassToastPill, GlassWindowBackdrop,
 };
 use keybinds::{
     match_in_app_action, normalize_shortcut, GlobalHotkeyController, InAppAction,
@@ -66,12 +67,18 @@ use std::time::{Duration, Instant};
 use tray::{TrayAction, TrayController};
 
 const APP_WINDOW_TITLE: &str = "Rapid Notes (GPUI)";
-const NOTE_CONTENT_PADDING: f32 = 16.0;
-const CHROME_HOVER_TRIGGER: f32 = NOTE_CONTENT_PADDING;
+const NOTE_CONTENT_PADDING: f32 = 32.0;
+const CHROME_HOVER_TRIGGER: f32 = 16.0;
 const TOP_BAR_HEIGHT: f32 = 44.0;
 const BOTTOM_BAR_HEIGHT: f32 = 42.0;
 const TOP_BAR_BUTTON_SIZE: f32 = 32.0;
 const BOTTOM_BAR_BUTTON_SIZE: f32 = 30.0;
+const RESIZE_EDGE_THICKNESS: f32 = 6.0;
+const RESIZE_CORNER_SIZE: f32 = 12.0;
+const WINDOW_MIN_WIDTH: f32 = 360.0;
+const WINDOW_MAX_WIDTH: f32 = 1200.0;
+const WINDOW_MIN_HEIGHT: f32 = 280.0;
+const WINDOW_MAX_HEIGHT: f32 = 900.0;
 const GRID_OUTER_PAD: f32 = 40.0;
 const GRID_CARD_GAP: f32 = 44.0;
 const GRID_FLYOUT_OPEN_SECS: f32 = 0.24;
@@ -82,6 +89,95 @@ const SLIDE_ANIM_SECS: f32 = 0.16;
 const MAX_GLANCE_PREWARM_POOL: usize = 16;
 const GLANCE_PREWARM_DELAY: Duration = Duration::from_millis(120);
 const GLANCE_PREWARM_INTERVAL: Duration = Duration::from_millis(45);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeEdge {
+    North,
+    South,
+    East,
+    West,
+    NorthEast,
+    NorthWest,
+    SouthEast,
+    SouthWest,
+}
+
+impl ResizeEdge {
+    fn has_north(self) -> bool {
+        matches!(self, Self::North | Self::NorthEast | Self::NorthWest)
+    }
+
+    fn has_south(self) -> bool {
+        matches!(self, Self::South | Self::SouthEast | Self::SouthWest)
+    }
+
+    fn has_east(self) -> bool {
+        matches!(self, Self::East | Self::NorthEast | Self::SouthEast)
+    }
+
+    fn has_west(self) -> bool {
+        matches!(self, Self::West | Self::NorthWest | Self::SouthWest)
+    }
+
+    fn cursor_style(self) -> CursorStyle {
+        match self {
+            Self::West | Self::East => CursorStyle::ResizeLeftRight,
+            Self::North | Self::South => CursorStyle::ResizeUpDown,
+            Self::NorthWest | Self::SouthEast => CursorStyle::ResizeUpLeftDownRight,
+            Self::NorthEast | Self::SouthWest => CursorStyle::ResizeUpRightDownLeft,
+        }
+    }
+}
+
+fn compute_resize_rect(
+    edge: ResizeEdge,
+    start_rect_px: [i32; 4],
+    start_size_logical: [f32; 2],
+    start_cursor_px: [i32; 2],
+    cur_cursor_px: [i32; 2],
+    scale: f32,
+) -> ([f32; 2], [i32; 2], [i32; 2]) {
+    let scale = scale.max(1.0);
+    let dx_logical = (cur_cursor_px[0] - start_cursor_px[0]) as f32 / scale;
+    let dy_logical = (cur_cursor_px[1] - start_cursor_px[1]) as f32 / scale;
+
+    let raw_w = if edge.has_east() {
+        start_size_logical[0] + dx_logical
+    } else if edge.has_west() {
+        start_size_logical[0] - dx_logical
+    } else {
+        start_size_logical[0]
+    };
+    let raw_h = if edge.has_south() {
+        start_size_logical[1] + dy_logical
+    } else if edge.has_north() {
+        start_size_logical[1] - dy_logical
+    } else {
+        start_size_logical[1]
+    };
+
+    let new_w = raw_w.clamp(WINDOW_MIN_WIDTH, WINDOW_MAX_WIDTH).round();
+    let new_h = raw_h.clamp(WINDOW_MIN_HEIGHT, WINDOW_MAX_HEIGHT).round();
+    let base_w_px = start_rect_px[2] - start_rect_px[0];
+    let base_h_px = start_rect_px[3] - start_rect_px[1];
+    let extra_w_px = base_w_px - (start_size_logical[0] * scale).round() as i32;
+    let extra_h_px = base_h_px - (start_size_logical[1] * scale).round() as i32;
+    let new_w_px = ((new_w * scale).round() as i32 + extra_w_px).max(1);
+    let new_h_px = ((new_h * scale).round() as i32 + extra_h_px).max(1);
+
+    let new_left_px = if edge.has_west() {
+        start_rect_px[2] - new_w_px
+    } else {
+        start_rect_px[0]
+    };
+    let new_top_px = if edge.has_north() {
+        start_rect_px[3] - new_h_px
+    } else {
+        start_rect_px[1]
+    };
+
+    ([new_w, new_h], [new_left_px, new_top_px], [new_w_px, new_h_px])
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -360,6 +456,7 @@ struct RapidNotesApp {
     foreground_at_summon: Option<isize>,
     focus_retry_remaining: u8,
     shown_at: Instant,
+    hidden_at: Option<Instant>,
 
     // Persistence tracking
     last_observed_pos_px: Option<[i32; 2]>,
@@ -374,6 +471,7 @@ struct RapidNotesApp {
     cloak_started_this_frame: bool,
     search_open: bool,
     search_input: Entity<GlassTextInput>,
+    search_selected_idx: usize,
     grid_selected_idx: usize,
     grid_origin_logical: [f32; 2],
     grid_scroll_y: f32,
@@ -418,9 +516,11 @@ struct RapidNotesApp {
     context_menu_overlay: Option<NativeOverlayEntry<ContextMenuOverlayView>>,
 
     // Resize grip state
-    resizing_drag: bool,
-    resize_start_cursor: Point<gpui::Pixels>,
+    resize_drag_edge: Option<ResizeEdge>,
+    resize_start_cursor_px: [i32; 2],
+    resize_start_rect_px: [i32; 4],
     resize_start_size: [f32; 2],
+    resize_start_scale: f32,
 
     // Secondary Settings & Note Appearance windows
     settings_window: Option<(
@@ -549,13 +649,15 @@ impl RapidNotesApp {
 
         let search_input = cx.new(|cx| {
             let entity_for_search = self_entity.clone();
-            GlassTextInput::new("Search notes...", "", palette, cx).on_change(
-                move |_, _, cx| {
-                    entity_for_search.update(cx, |_, cx| {
+            GlassTextInput::new("Search notes...", "", palette, cx)
+                .borderless(true)
+                .font_size(13.0)
+                .on_change(move |_, _, cx| {
+                    entity_for_search.update(cx, |app, cx| {
+                        app.search_selected_idx = 0;
                         cx.notify();
                     });
-                },
-            )
+                })
         });
 
         let grid_selected_idx = notes.active_idx;
@@ -579,6 +681,7 @@ impl RapidNotesApp {
             foreground_at_summon: None,
             focus_retry_remaining: 0,
             shown_at: Instant::now(),
+            hidden_at: start_hidden.then(Instant::now),
             last_observed_pos_px: Some(target_px),
             pos_dirty_since: None,
             notes_dirty_since: None,
@@ -589,6 +692,7 @@ impl RapidNotesApp {
             cloak_started_this_frame: false,
             search_open: false,
             search_input,
+            search_selected_idx: 0,
             grid_selected_idx,
             grid_origin_logical: [0.0, 0.0],
             grid_scroll_y: 0.0,
@@ -629,9 +733,11 @@ impl RapidNotesApp {
             bottom_overlay_backdrop: None,
             stale_overlay_backdrops: Vec::new(),
             context_menu_overlay: None,
-            resizing_drag: false,
-            resize_start_cursor: point(px(0.0), px(0.0)),
+            resize_drag_edge: None,
+            resize_start_cursor_px: [0, 0],
+            resize_start_rect_px: [0, 0, 0, 0],
             resize_start_size: editor_size,
+            resize_start_scale: ppp,
             settings_window: None,
             note_appearance_window: None,
             last_deleted_theme: None,
@@ -927,6 +1033,10 @@ impl RapidNotesApp {
         }
     }
 
+    fn is_resizing(&self) -> bool {
+        self.resize_drag_edge.is_some()
+    }
+
     fn compute_open_pos_px(config: &AppConfig, size_px: [i32; 2]) -> [i32; 2] {
         match config.open_monitor {
             OpenMonitor::MainMonitor => {
@@ -941,6 +1051,25 @@ impl RapidNotesApp {
                 resolve_window_pos_in_work_area(None, size_px, mouse_work)
             }
         }
+    }
+
+    fn compute_centered_open_pos_px(config: &AppConfig, size_px: [i32; 2]) -> [i32; 2] {
+        let work_rect = match config.open_monitor {
+            OpenMonitor::MainMonitor => get_primary_monitor_work_area_px(),
+            OpenMonitor::MouseMonitor => get_cursor_monitor_work_area_px(),
+        };
+        resolve_window_pos_in_work_area(None, size_px, work_rect)
+    }
+
+    fn should_auto_center(
+        enabled: bool,
+        delay_secs: u32,
+        always_on_top: bool,
+        hidden_elapsed: Option<Duration>,
+    ) -> bool {
+        enabled
+            && !always_on_top
+            && hidden_elapsed.is_some_and(|e| e >= Duration::from_secs(delay_secs as u64))
     }
 
     fn editor_logical_size(&self) -> [f32; 2] {
@@ -1223,7 +1352,7 @@ impl RapidNotesApp {
             && self.uncloak_frames_remaining == 0
             && self.glance_finalize_frames == 0
             && self.slide_started_at.is_none()
-            && !self.resizing_drag
+            && !self.is_resizing()
             && self.settings_window.is_none()
             && self.note_appearance_window.is_none()
             && !self.glance_prewarm_ready
@@ -1862,6 +1991,7 @@ impl RapidNotesApp {
         self.cloak_started_this_frame = false;
         self.pending_cloak_rect_px = None;
         self.window_hidden = true;
+        self.hidden_at = Some(Instant::now());
         self.top_hovered = false;
         self.bottom_hovered = false;
         self.clear_all_chrome_overlay_backdrops();
@@ -1895,6 +2025,13 @@ impl RapidNotesApp {
         self.glance_last_prewarm_at = None;
         self.startup_hide_after_warmup = false;
         self.window_hidden = false;
+        let auto_center = Self::should_auto_center(
+            self.config.auto_center_enabled,
+            self.config.auto_center_delay_secs,
+            self.config.always_on_top,
+            self.hidden_at.map(|t| t.elapsed()),
+        );
+        self.hidden_at = None;
         self.shown_at = Instant::now();
         self.wake_state.set_hidden(false);
 
@@ -1904,7 +2041,14 @@ impl RapidNotesApp {
             (editor_size[0] * ppp).round() as i32,
             (editor_size[1] * ppp).round() as i32,
         ];
-        let pos_px = Self::compute_open_pos_px(&self.config, size_px);
+        let pos_px = if auto_center {
+            let centered = Self::compute_centered_open_pos_px(&self.config, size_px);
+            self.config.window_pos = Some([centered[0] as f32, centered[1] as f32]);
+            let _ = self.config.save();
+            centered
+        } else {
+            Self::compute_open_pos_px(&self.config, size_px)
+        };
         let size_changed = self.last_applied_size != Some((editor_size, size_px));
         self.last_observed_pos_px = Some(pos_px);
         self.last_applied_size = Some((editor_size, size_px));
@@ -3007,6 +3151,15 @@ impl RapidNotesApp {
                 self.config.hide_on_focus_loss = val;
                 let _ = self.config.save();
             }
+            SettingsAction::ToggleAutoCenter(val) => {
+                self.config.auto_center_enabled = val;
+                let _ = self.config.save();
+            }
+            SettingsAction::SetAutoCenterDelaySecs(secs) => {
+                self.config.auto_center_delay_secs = secs;
+                self.config.clamp_values();
+                let _ = self.config.save();
+            }
             SettingsAction::ToggleAutoDeleteEmpty(val) => {
                 self.config.auto_delete_empty = val;
                 let _ = self.config.save();
@@ -3046,6 +3199,9 @@ impl RapidNotesApp {
 
     fn create_and_focus_new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hide_context_menu();
+        if self.search_open {
+            self.close_search(false, window, cx);
+        }
         if self.view_mode == ViewMode::Grid {
             let new_card_idx = self.notes.notes.len();
             self.begin_exit_grid_mode(true, new_card_idx, GridCloseAction::CreateNewNote, window, cx);
@@ -3122,6 +3278,9 @@ impl RapidNotesApp {
         cx: &mut Context<Self>,
     ) {
         self.hide_context_menu();
+        if self.search_open {
+            self.close_search(false, window, cx);
+        }
         let prev = self.notes.active_idx;
         if let Some(new_idx) = self.notes.step_note(delta, self.config.auto_delete_empty) {
             self.notes_version = self.notes_version.wrapping_add(1);
@@ -3415,7 +3574,7 @@ impl RapidNotesApp {
                     self.shown_at.elapsed(),
                     self.startup_frames,
                     guard_uncloak,
-                    self.resizing_drag,
+                    self.is_resizing(),
                     self.settings_window.is_some() || self.note_appearance_window.is_some(),
                     self.hwnd,
                     self.foreground_at_summon,
@@ -3456,7 +3615,7 @@ impl RapidNotesApp {
         }
 
         if let Some(dirty_at) = self.pos_dirty_since {
-            if !self.resizing_drag && dirty_at.elapsed() >= Duration::from_millis(350) {
+            if !self.is_resizing() && dirty_at.elapsed() >= Duration::from_millis(350) {
                 if let Some(pos_px) = self.last_observed_pos_px {
                     self.config.window_pos = Some([pos_px[0] as f32, pos_px[1] as f32]);
                     let _ = self.config.save();
@@ -3512,11 +3671,7 @@ impl RapidNotesApp {
             InAppAction::OpenSettings => self.open_settings_window(window, cx),
             InAppAction::HideWindow => {
                 if self.search_open {
-                    self.search_open = false;
-                    self.search_input.update(cx, |i, cx| i.set_text("", cx));
-                    if self.view_mode == ViewMode::Editor {
-                        self.editor.update(cx, |ed, cx| ed.focus(window, cx));
-                    }
+                    self.close_search(true, window, cx);
                 } else if self.view_mode == ViewMode::Grid {
                     self.begin_exit_grid_mode(
                         true,
@@ -3564,12 +3719,16 @@ impl RapidNotesApp {
                 if self.view_mode != ViewMode::Editor {
                     return;
                 }
-                self.search_open = !self.search_open;
                 if self.search_open {
-                    self.search_input.update(cx, |inp, cx| inp.focus(window, cx));
+                    self.close_search(true, window, cx);
                 } else {
-                    self.search_input.update(cx, |i, cx| i.set_text("", cx));
-                    self.editor.update(cx, |ed, cx| ed.focus(window, cx));
+                    self.search_open = true;
+                    self.search_selected_idx = 0;
+                    if !self.config.always_show_chrome {
+                        self.top_hovered = false;
+                        self.clear_chrome_overlay_backdrop(true);
+                    }
+                    self.search_input.update(cx, |inp, cx| inp.focus(window, cx));
                 }
             }
             InAppAction::FormatBold | InAppAction::FormatItalic | InAppAction::FormatCode => {
@@ -3825,6 +3984,53 @@ impl RapidNotesApp {
             }
             return;
         }
+        if self.search_open
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.shift
+        {
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    self.close_search(true, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" => {
+                    let query = self.search_input.read(cx).text().to_string();
+                    let matches = search_matching_note_indices(&self.notes.notes, &query);
+                    if !matches.is_empty() {
+                        let cur = self.search_selected_idx.min(matches.len() - 1);
+                        self.search_selected_idx = cur.saturating_sub(1);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "down" => {
+                    let query = self.search_input.read(cx).text().to_string();
+                    let matches = search_matching_note_indices(&self.notes.notes, &query);
+                    if !matches.is_empty() {
+                        let cur = self.search_selected_idx.min(matches.len() - 1);
+                        self.search_selected_idx = (cur + 1).min(matches.len() - 1);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" => {
+                    let query = self.search_input.read(cx).text().to_string();
+                    let matches = search_matching_note_indices(&self.notes.notes, &query);
+                    if let Some(&idx) = matches
+                        .get(self.search_selected_idx.min(matches.len().saturating_sub(1)))
+                    {
+                        self.select_search_result(idx, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Some(action) = match_in_app_action(&event.keystroke, &self.config.keybinds) {
             self.execute_in_app_action(action, window, cx);
             cx.stop_propagation();
@@ -3897,6 +4103,104 @@ fn chrome_overlay_tint_rgb(style: &GlassStyle) -> [u8; 3] {
     } else {
         [28, 28, 28]
     }
+}
+
+fn search_matching_note_indices(notes: &[notes::Note], query: &str) -> Vec<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        (0..notes.len()).collect()
+    } else {
+        notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.content.to_ascii_lowercase().contains(&q))
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+fn build_search_highlight_runs(
+    line: &str,
+    query_lower: &str,
+    font_family: &str,
+    base_color: gpui::Hsla,
+    highlight_bg: gpui::Hsla,
+) -> Vec<TextRun> {
+    let normal_font = editor_font(font_family, false, false);
+    if line.is_empty() {
+        return Vec::new();
+    }
+    if query_lower.is_empty() {
+        return vec![TextRun {
+            len: line.len(),
+            font: normal_font,
+            color: base_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+    }
+
+    let bold_font = editor_font(font_family, true, false);
+    let lower = line.to_ascii_lowercase();
+    let mut runs = Vec::new();
+    let mut cursor = 0usize;
+    let q_len = query_lower.len();
+
+    while cursor < line.len() {
+        if let Some(rel) = lower[cursor..].find(query_lower) {
+            let m_start = cursor + rel;
+            let m_end = m_start + q_len;
+            if line.is_char_boundary(m_start) && line.is_char_boundary(m_end) {
+                if m_start > cursor {
+                    runs.push(TextRun {
+                        len: m_start - cursor,
+                        font: normal_font.clone(),
+                        color: base_color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    });
+                }
+                runs.push(TextRun {
+                    len: m_end - m_start,
+                    font: bold_font.clone(),
+                    color: base_color,
+                    background_color: Some(highlight_bg),
+                    underline: None,
+                    strikethrough: None,
+                });
+                cursor = m_end;
+                continue;
+            }
+            if let Some(ch) = line[cursor..].chars().next() {
+                let next = cursor + ch.len_utf8();
+                runs.push(TextRun {
+                    len: next - cursor,
+                    font: normal_font.clone(),
+                    color: base_color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+                cursor = next;
+            } else {
+                break;
+            }
+        } else {
+            runs.push(TextRun {
+                len: line.len() - cursor,
+                font: normal_font,
+                color: base_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+            break;
+        }
+    }
+
+    runs
 }
 
 /// Returns `(acrylic_wash_bg, fallback_bg, divider_border)` for in-window chrome overlays.
@@ -4008,7 +4312,7 @@ impl Render for RapidNotesApp {
                     if self.config.always_show_chrome || self.bottom_hovered || nav_flashing {
                         BOTTOM_BAR_HEIGHT + 8.0
                     } else {
-                        NOTE_CONTENT_PADDING
+                        16.0
                     }
                 };
                 Some(
@@ -4032,6 +4336,36 @@ impl Render for RapidNotesApp {
         if self.slide_started_at.is_some() || self.toast.is_some() {
             window.request_animation_frame();
         }
+
+        let resize_entity_move = cx.entity().clone();
+        let resize_entity_up = cx.entity().clone();
+        let resize_capture_layer = div().absolute().size_0().child(
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let entity_move = resize_entity_move.clone();
+                    window.on_mouse_event(move |_ev: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && entity_move.read(cx).is_resizing()
+                            && entity_move.update(cx, |this, cx| this.update_resize_drag(cx))
+                        {
+                            window.bounds_changed(cx);
+                        }
+                    });
+                    let entity_up = resize_entity_up.clone();
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && ev.button == MouseButton::Left
+                            && entity_up.read(cx).is_resizing()
+                        {
+                            entity_up.update(cx, |this, cx| this.finish_resize_drag(cx));
+                            window.bounds_changed(cx);
+                        }
+                    });
+                },
+            )
+            .size_0(),
+        );
 
         let body: AnyElement = match self.view_mode {
             ViewMode::Editor => self.render_editor_view(&style, window, cx),
@@ -4058,16 +4392,10 @@ impl Render for RapidNotesApp {
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                if this.resizing_drag {
-                    let dx = f32::from(ev.position.x - this.resize_start_cursor.x);
-                    let dy = f32::from(ev.position.y - this.resize_start_cursor.y);
-                    this.config.window_size[0] =
-                        (this.resize_start_size[0] + dx).clamp(360.0, 1200.0).round();
-                    this.config.window_size[1] =
-                        (this.resize_start_size[1] + dy).clamp(280.0, 900.0).round();
-                    this.ensure_window_size_synced(window);
-                    cx.notify();
-                } else if this.view_mode == ViewMode::Editor && !this.config.always_show_chrome {
+                if !this.is_resizing()
+                    && this.view_mode == ViewMode::Editor
+                    && !this.config.always_show_chrome
+                {
                     let h = f32::from(window.viewport_size().height);
                     let y = f32::from(ev.position.y);
                     let (mut top_h, mut bot_h) =
@@ -4096,26 +4424,8 @@ impl Render for RapidNotesApp {
                     }
                 }
             }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.resizing_drag {
-                        this.resizing_drag = false;
-                        let _ = this.config.save();
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _| {
-                    if this.resizing_drag {
-                        this.resizing_drag = false;
-                        let _ = this.config.save();
-                    }
-                }),
-            )
             .on_scroll(cx.listener(Self::on_scroll_wheel))
+            .child(resize_capture_layer)
             .child(body)
             .when_some(toast_el, |el, toast| el.child(toast))
     }
@@ -4233,7 +4543,7 @@ impl RapidNotesApp {
             || self.window_hidden
             || self.config.always_show_chrome
             || self.uncloak_frames_remaining > 0
-            || self.resizing_drag
+            || self.is_resizing()
         {
             return;
         }
@@ -4287,7 +4597,7 @@ impl RapidNotesApp {
         if self.view_mode != ViewMode::Editor
             || self.window_hidden
             || self.config.always_show_chrome
-            || self.resizing_drag
+            || self.is_resizing()
             || !(self.top_hovered || self.bottom_hovered)
         {
             return;
@@ -4378,7 +4688,7 @@ impl RapidNotesApp {
         if self.view_mode != ViewMode::Editor
             || self.window_hidden
             || self.uncloak_frames_remaining > 0
-            || self.resizing_drag
+            || self.is_resizing()
             || self.slide_started_at.is_some()
         {
             return;
@@ -4499,6 +4809,116 @@ impl RapidNotesApp {
         }
     }
 
+    fn start_resize_drag(
+        &mut self,
+        edge: ResizeEdge,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scale = window.scale_factor().max(1.0);
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+        let size_l = if vp_w >= 100.0 && vp_h >= 100.0 {
+            [vp_w.round(), vp_h.round()]
+        } else {
+            self.editor_logical_size()
+        };
+        let rect_px = get_window_rect_px(self.hwnd).unwrap_or_else(|| {
+            let pos = self.last_observed_pos_px.unwrap_or([0, 0]);
+            [
+                pos[0],
+                pos[1],
+                pos[0] + (size_l[0] * scale).round() as i32,
+                pos[1] + (size_l[1] * scale).round() as i32,
+            ]
+        });
+        let cursor_px = get_cursor_pos_px().unwrap_or([rect_px[2], rect_px[3]]);
+        self.resize_drag_edge = Some(edge);
+        self.resize_start_cursor_px = cursor_px;
+        self.resize_start_rect_px = rect_px;
+        self.resize_start_size = size_l;
+        self.resize_start_scale = scale;
+        self.top_hovered = false;
+        self.bottom_hovered = false;
+        self.clear_all_chrome_overlay_backdrops();
+        self.hide_all_editor_overlays();
+        cx.notify();
+    }
+
+    fn update_resize_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(edge) = self.resize_drag_edge else {
+            return false;
+        };
+        let Some(cur_cursor_px) = get_cursor_pos_px() else {
+            return false;
+        };
+        let (new_size_l, new_pos_px, new_size_px) = compute_resize_rect(
+            edge,
+            self.resize_start_rect_px,
+            self.resize_start_size,
+            self.resize_start_cursor_px,
+            cur_cursor_px,
+            self.resize_start_scale,
+        );
+        if self.config.window_size == new_size_l
+            && (!(edge.has_west() || edge.has_north())
+                || self.last_observed_pos_px == Some(new_pos_px))
+        {
+            return false;
+        }
+        self.config.window_size = new_size_l;
+        let logical_size_px = [
+            (new_size_l[0] * self.resize_start_scale).round() as i32,
+            (new_size_l[1] * self.resize_start_scale).round() as i32,
+        ];
+        self.last_applied_size = Some((new_size_l, logical_size_px));
+        position_window_px_no_activate(self.hwnd, new_pos_px, new_size_px);
+        if edge.has_west() || edge.has_north() {
+            self.last_observed_pos_px = Some(new_pos_px);
+            self.config.window_pos = Some([new_pos_px[0] as f32, new_pos_px[1] as f32]);
+        }
+        cx.notify();
+        true
+    }
+
+    fn finish_resize_drag(&mut self, cx: &mut Context<Self>) {
+        if self.resize_drag_edge.take().is_none() {
+            return;
+        }
+        if let Some(pos_px) = get_window_pos_px(self.hwnd) {
+            self.last_observed_pos_px = Some(pos_px);
+            self.config.window_pos = Some([pos_px[0] as f32, pos_px[1] as f32]);
+        }
+        self.backdrop.invalidate();
+        self.ensure_dwm_synced();
+        let _ = self.config.save();
+        self.destroy_glance_pool(cx);
+        self.sync_settings_window(cx);
+        cx.notify();
+    }
+
+    fn close_search(&mut self, focus_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = false;
+        self.search_selected_idx = 0;
+        self.search_input.update(cx, |i, cx| i.set_text("", cx));
+        if focus_editor && self.view_mode == ViewMode::Editor {
+            self.editor.update(cx, |ed, cx| ed.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn select_search_result(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_search(false, window, cx);
+        if idx < self.notes.notes.len() && idx != self.notes.active_idx {
+            let dir = if idx > self.notes.active_idx { 1.0 } else { -1.0 };
+            self.switch_to_note(idx, dir, window, cx);
+        } else if self.view_mode == ViewMode::Editor {
+            self.editor.update(cx, |ed, cx| ed.focus(window, cx));
+            cx.notify();
+        }
+    }
+
     fn render_editor_view(
         &mut self,
         style: &GlassStyle,
@@ -4507,6 +4927,7 @@ impl RapidNotesApp {
     ) -> AnyElement {
         let p = style.palette();
         let (wash_bg, fallback_bg, divider_border) = chrome_overlay_colors(style);
+        let [tint_r, tint_g, tint_b] = chrome_overlay_tint_rgb(style);
         let entity = cx.entity().clone();
         let nav_flashing = self
             .nav_flash_until
@@ -4561,90 +4982,218 @@ impl RapidNotesApp {
             format!("Pin Always on Top ({})", self.config.keybinds.toggle_always_on_top)
         };
 
-        let search_strip = if self.search_open {
-            let query = self.search_input.read(cx).text().trim().to_ascii_lowercase();
-            let matches: Vec<(usize, String)> = if !query.is_empty() {
-                self.notes
-                    .notes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, n)| n.content.to_ascii_lowercase().contains(&query))
-                    .take(5)
-                    .map(|(i, n)| (i, n.compact_excerpt(22)))
-                    .collect()
+        let inline_search_view = self.search_open.then(|| {
+            let query_raw = self.search_input.read(cx).text().trim().to_string();
+            let query_lower = query_raw.to_ascii_lowercase();
+            let matched_indices = search_matching_note_indices(&self.notes.notes, &query_raw);
+            let match_count = matched_indices.len();
+            let selected_pos = if match_count == 0 {
+                0
             } else {
-                Vec::new()
+                self.search_selected_idx.min(match_count - 1)
             };
 
-            Some(
-                div().pb(px(8.0)).child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .px(px(12.0))
-                        .py(px(10.0))
-                        .rounded(px(10.0))
-                        .bg(p.overlay_fill(1.0))
-                        .border_1()
-                        .border_color(p.overlay_stroke)
-                        .shadow_md()
-                        .child(
+            let card_bg = if style.is_light() {
+                rgba_u8(tint_r, tint_g, tint_b, 64)
+            } else {
+                rgba_u8(tint_r, tint_g, tint_b, 54)
+            };
+            let card_hover_bg = if style.is_light() {
+                rgba_u8(tint_r, tint_g, tint_b, 128)
+            } else {
+                rgba_u8(tint_r, tint_g, tint_b, 114)
+            };
+            let card_selected_border = if style.is_light() {
+                rgba_u8(0, 0, 0, 72)
+            } else {
+                rgba_u8(255, 255, 255, 90)
+            };
+            let highlight_bg = if style.is_light() {
+                rgba_u8(0, 0, 0, 32)
+            } else {
+                rgba_u8(255, 255, 255, 42)
+            };
+            let count_label = if query_lower.is_empty() {
+                format!("{total} notes")
+            } else {
+                format!("{match_count} / {total}")
+            };
+
+            let results_body: AnyElement = if matched_indices.is_empty() {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font(ui_font(false))
+                    .text_size(px(12.5))
+                    .text_color(p.muted_text)
+                    .child("No matching notes")
+                    .into_any_element()
+            } else {
+                div()
+                    .id("rn_search_results")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .pt(px(10.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(matched_indices.into_iter().enumerate().map(|(pos, idx)| {
+                        let note = &self.notes.notes[idx];
+                        let is_selected = pos == selected_pos;
+                        let is_current = idx == active_idx;
+                        let rel_time = format_relative_time(note.modified_epoch);
+                        let note_font = self
+                            .config
+                            .effective_editor_font_for_note(Some(&note.filename))
+                            .to_string();
+                        let preview_lines = note.preview_lines(4);
+                        let has_content = !note.content.trim().is_empty();
+
+                        let preview_el: AnyElement = if !has_content {
+                            div()
+                                .font(editor_font(&note_font, false, false))
+                                .text_size(px(12.5))
+                                .line_height(px(17.5))
+                                .text_color(p.muted_text)
+                                .child("Empty note")
+                                .into_any_element()
+                        } else {
                             div()
                                 .w_full()
                                 .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(div().flex_1().child(self.search_input.clone()))
-                                .child(
-                                    GlassButton::new("btn_close_search", "Close", p).small().on_click({
-                                        let entity = entity.clone();
-                                        move |_, window, cx| {
-                                            entity.update(cx, |app, cx| {
-                                                app.search_open = false;
-                                                app.search_input
-                                                    .update(cx, |i, cx| i.set_text("", cx));
-                                                app.editor.update(cx, |ed, cx| ed.focus(window, cx));
-                                                cx.notify();
-                                            });
-                                        }
-                                    }),
-                                ),
-                        )
-                        .when(!matches.is_empty(), |el| {
-                            el.child(
+                                .flex_col()
+                                .overflow_hidden()
+                                .children(preview_lines.into_iter().map(|line| {
+                                    if line.is_empty() {
+                                        div().w_full().h(px(17.5)).into_any_element()
+                                    } else {
+                                        let runs = build_search_highlight_runs(
+                                            &line,
+                                            &query_lower,
+                                            &note_font,
+                                            p.primary_text,
+                                            highlight_bg,
+                                        );
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(12.5))
+                                            .line_height(px(17.5))
+                                            .child(
+                                                StyledText::new(SharedString::from(line))
+                                                    .with_runs(runs),
+                                            )
+                                            .into_any_element()
+                                    }
+                                }))
+                                .into_any_element()
+                        };
+
+                        let entity = entity.clone();
+                        div()
+                            .id(SharedString::from(format!("rn_search_item_{idx}")))
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(9.0))
+                            .rounded(px(8.0))
+                            .bg(if is_selected { card_hover_bg } else { card_bg })
+                            .border_1()
+                            .border_color(if is_selected {
+                                card_selected_border
+                            } else {
+                                divider_border
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(card_hover_bg))
+                            .on_click(move |_, window, cx| {
+                                entity.update(cx, |app, cx| {
+                                    app.select_search_result(idx, window, cx);
+                                });
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
                                 div()
-                                    .pt(px(6.0))
+                                    .w_full()
                                     .flex()
-                                    .flex_wrap()
-                                    .gap(px(5.0))
-                                    .children(matches.into_iter().map(|(idx, excerpt)| {
-                                        let label = format!("#{} {excerpt}", idx + 1);
-                                        let entity = entity.clone();
-                                        GlassButton::new(
-                                            SharedString::from(format!("search_hit_{idx}")),
-                                            label,
-                                            p,
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font(ui_font(false))
+                                            .text_size(px(11.0))
+                                            .text_color(p.muted_text)
+                                            .child(format!("#{} · {rel_time}", idx + 1)),
+                                    )
+                                    .when(is_current, |el| {
+                                        el.child(
+                                            div()
+                                                .font(ui_font(true))
+                                                .text_size(px(10.5))
+                                                .text_color(p.secondary_text)
+                                                .child("Current"),
                                         )
-                                        .small()
-                                        .on_click(move |_, window, cx| {
-                                            entity.update(cx, |app, cx| {
-                                                let dir = if idx > app.notes.active_idx {
-                                                    1.0
-                                                } else {
-                                                    -1.0
-                                                };
-                                                app.switch_to_note(idx, dir, window, cx);
-                                            });
-                                        })
-                                    })),
+                                    }),
                             )
-                        }),
-                ),
-            )
-        } else {
-            None
-        };
+                            .child(preview_el)
+                    }))
+                    .into_any_element()
+            };
+
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(36.0))
+                        .px(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(wash_bg)
+                        .border_1()
+                        .border_color(divider_border)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(GlassIcon::new(GlassIconKind::Search, p.muted_text).size(px(14.0)))
+                        .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+                        .child(
+                            div()
+                                .font(ui_font(false))
+                                .text_size(px(11.0))
+                                .text_color(p.muted_text)
+                                .child(count_label),
+                        )
+                        .child(
+                            GlassIconButton::new("btn_close_search", GlassIconKind::Close, p)
+                                .size(26.0)
+                                .icon_size(13.0)
+                                .tooltip("Close Search (Esc)")
+                                .on_click({
+                                    let entity = entity.clone();
+                                    move |_, window, cx| {
+                                        entity.update(cx, |app, cx| {
+                                            app.close_search(true, window, cx);
+                                        });
+                                    }
+                                }),
+                        ),
+                )
+                .child(results_body)
+                .into_any_element()
+        });
 
         let top_bar = show_top.then(|| {
             let has_backdrop = top_backdrop_img.is_some();
@@ -4662,7 +5211,6 @@ impl RapidNotesApp {
                         .border_color(divider_border)
                         .occlude()
                         .cursor_default()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .when_some(top_backdrop_img, |el, img| {
                             el.child(render_blurred_backdrop_layer(img))
                         })
@@ -4679,143 +5227,112 @@ impl RapidNotesApp {
                         .items_center()
                         .justify_between()
                         .child(
+                            GlassIconButton::new("btn_search", GlassIconKind::Search, p)
+                                .size(TOP_BAR_BUTTON_SIZE)
+                                .active(self.search_open)
+                                .tooltip(format!(
+                                    "Search Notes ({})",
+                                    self.config.keybinds.search_notes
+                                ))
+                                .on_click({
+                                    let entity = entity.clone();
+                                    move |_, window, cx| {
+                                        entity.update(cx, |app, cx| {
+                                            app.execute_in_app_action(
+                                                InAppAction::SearchNotes,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
                             div()
                                 .id("rn_top_drag_zone")
                                 .flex_1()
-                                .h_full()
-                                .flex()
-                                .items_center()
-                                .window_control_area(WindowControlArea::Drag)
-                                .child(
-                                    div()
-                                        .font(ui_font(false))
-                                        .text_size(px(11.5))
-                                        .text_color(p.muted_text)
-                                        .child(format!("Note {} / {}", active_idx + 1, total)),
-                                ),
+                                .mt(px(RESIZE_EDGE_THICKNESS))
+                                .h(px(TOP_BAR_HEIGHT - RESIZE_EDGE_THICKNESS))
+                                .window_control_area(WindowControlArea::Drag),
                         )
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(4.0))
-                        .child(
-                            GlassIconButton::new("btn_new", GlassIconKind::Plus, p)
-                                .size(TOP_BAR_BUTTON_SIZE)
-                                .tooltip(format!("New Note ({})", self.config.keybinds.new_note))
-                                .on_click({
-                                    let entity = entity.clone();
-                                    move |_, window, cx| {
-                                        entity.update(cx, |app, cx| {
-                                            app.create_and_focus_new_note(window, cx);
-                                        });
-                                    }
-                                }),
-                        )
-                        .child(
-                            GlassIconButton::new("btn_grid", GlassIconKind::Grid, p)
-                                .size(TOP_BAR_BUTTON_SIZE)
-                                .tooltip(format!(
-                                    "At-a-Glance Grid ({})",
-                                    self.config.keybinds.toggle_grid_view
-                                ))
-                                .on_click({
-                                    let entity = entity.clone();
-                                    move |_, window, cx| {
-                                        entity.update(cx, |app, cx| app.enter_grid_mode(window, cx));
-                                    }
-                                }),
-                        )
-                        .child(
-                            GlassIconButton::new("btn_copy", GlassIconKind::Copy, p)
-                                .size(TOP_BAR_BUTTON_SIZE)
-                                .tooltip(format!("Copy Note ({})", self.config.keybinds.copy_note))
-                                .on_click({
-                                    let entity = entity.clone();
-                                    move |_, window, cx| {
-                                        entity.update(cx, |app, cx| {
-                                            app.execute_in_app_action(
-                                                InAppAction::CopyNote,
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                }),
-                        )
-                        .child(
-                            GlassIconButton::new("btn_pin", GlassIconKind::Pin, p)
-                                .size(TOP_BAR_BUTTON_SIZE)
-                                .active(self.config.always_on_top)
-                                .tooltip(pin_tip)
-                                .on_click({
-                                    let entity = entity.clone();
-                                    move |_, window, cx| {
-                                        entity.update(cx, |app, cx| {
-                                            app.execute_in_app_action(
-                                                InAppAction::ToggleAlwaysOnTop,
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                }),
-                        )
-                        .child(
-                            GlassIconButton::new(
-                                "btn_note_appearance",
-                                GlassIconKind::Layers,
-                                p,
-                            )
-                            .size(TOP_BAR_BUTTON_SIZE)
-                            .active(note_appearance_open)
-                            .tooltip("Note Appearance")
-                            .on_click({
-                                let entity = entity.clone();
-                                move |_, window, cx| {
-                                    entity.update(cx, |app, cx| {
-                                        app.open_note_appearance_window_for_active(window, cx);
-                                    });
-                                }
-                            }),
-                        )
-                        .child(
-                            GlassIconButton::new("btn_settings", GlassIconKind::Gear, p)
-                                .size(TOP_BAR_BUTTON_SIZE)
-                                .active(settings_open)
-                                .tooltip(format!(
-                                    "Settings ({})",
-                                    self.config.keybinds.open_settings
-                                ))
-                                .on_click({
-                                    let entity = entity.clone();
-                                    move |_, window, cx| {
-                                        entity.update(cx, |app, cx| {
-                                            app.open_settings_window(window, cx);
-                                        });
-                                    }
-                                }),
-                        )
-                        .child(
-                            GlassIconButton::new("btn_hide", GlassIconKind::Hide, p)
-                                .size(TOP_BAR_BUTTON_SIZE)
-                                .tooltip(hide_tip)
-                                .on_click({
-                                    let entity = entity.clone();
-                                    move |_, window, cx| {
-                                        entity.update(cx, |app, cx| {
-                                            if app.config.always_on_top {
-                                                app.show_toast("Pinned on top — unpin to hide");
-                                            } else {
-                                                app.hide_to_tray(window, cx);
+                                .child(
+                                    GlassIconButton::new("btn_grid", GlassIconKind::Grid, p)
+                                        .size(TOP_BAR_BUTTON_SIZE)
+                                        .tooltip(format!(
+                                            "At-a-Glance Grid ({})",
+                                            self.config.keybinds.toggle_grid_view
+                                        ))
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            move |_, window, cx| {
+                                                entity.update(cx, |app, cx| {
+                                                    app.enter_grid_mode(window, cx)
+                                                });
                                             }
-                                            cx.notify();
-                                        });
-                                    }
-                                }),
+                                        }),
+                                )
+                                .child(
+                                    GlassIconButton::new("btn_pin", GlassIconKind::Pin, p)
+                                        .size(TOP_BAR_BUTTON_SIZE)
+                                        .active(self.config.always_on_top)
+                                        .tooltip(pin_tip)
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            move |_, window, cx| {
+                                                entity.update(cx, |app, cx| {
+                                                    app.execute_in_app_action(
+                                                        InAppAction::ToggleAlwaysOnTop,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    GlassIconButton::new("btn_settings", GlassIconKind::Gear, p)
+                                        .size(TOP_BAR_BUTTON_SIZE)
+                                        .active(settings_open)
+                                        .tooltip(format!(
+                                            "Settings ({})",
+                                            self.config.keybinds.open_settings
+                                        ))
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            move |_, window, cx| {
+                                                entity.update(cx, |app, cx| {
+                                                    app.open_settings_window(window, cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    GlassIconButton::new("btn_hide", GlassIconKind::Hide, p)
+                                        .size(TOP_BAR_BUTTON_SIZE)
+                                        .tooltip(hide_tip)
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            move |_, window, cx| {
+                                                entity.update(cx, |app, cx| {
+                                                    if app.config.always_on_top {
+                                                        app.show_toast(
+                                                            "Pinned on top — unpin to hide",
+                                                        );
+                                                    } else {
+                                                        app.hide_to_tray(window, cx);
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }
+                                        }),
+                                ),
                         ),
-                ),
-            )
+                )
         });
 
         let bottom_bar = show_bottom.then(|| {
@@ -4852,150 +5369,206 @@ impl RapidNotesApp {
                         .items_center()
                         .justify_between()
                         .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            GlassIconButton::new("nav_prev", GlassIconKind::ChevronLeft, p)
-                                .size(BOTTOM_BAR_BUTTON_SIZE)
-                                .tooltip(format!(
-                                    "Previous Note ({})",
-                                    self.config.keybinds.prev_note
-                                ))
-                                .on_click({
-                                    let entity = entity.clone();
-                                    move |_, window, cx| {
-                                        entity.update(cx, |app, cx| {
-                                            app.step_note_horizontal(-1, window, cx);
-                                        });
-                                    }
-                                }),
-                        )
-                        .child(
                             div()
-                                .font(ui_font(false))
-                                .text_size(px(11.5))
-                                .text_color(p.secondary_text)
-                                .child(format!("{} / {}", active_idx + 1, total)),
-                        )
-                        .child(
-                            GlassIconButton::new("nav_next", GlassIconKind::ChevronRight, p)
-                                .size(BOTTOM_BAR_BUTTON_SIZE)
-                                .tooltip(format!("Next Note ({})", self.config.keybinds.next_note))
-                                .on_click({
-                                    let entity = entity.clone();
-                                    move |_, window, cx| {
-                                        entity.update(cx, |app, cx| {
-                                            app.step_note_horizontal(1, window, cx);
-                                        });
-                                    }
-                                }),
-                        )
-                        .child(div().w(px(4.0)))
-                        .child(
-                            GlassPaginationDots::new("nav_dots", p, total, active_idx, 1.0)
-                                .on_select({
-                                    let entity = entity.clone();
-                                    move |target, window, cx| {
-                                        entity.update(cx, |app, cx| {
-                                            let dir = if target > app.notes.active_idx {
-                                                1.0
-                                            } else {
-                                                -1.0
-                                            };
-                                            app.switch_to_note(target, dir, window, cx);
-                                        });
-                                    }
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .pr(px(4.0))
-                                .font(ui_font(false))
-                                .text_size(px(11.0))
-                                .text_color(p.muted_text)
-                                .child(format!("{words}w · {chars}c")),
-                        )
-                        .child(
-                            GlassIconButton::new("nav_search", GlassIconKind::Search, p)
-                                .size(BOTTOM_BAR_BUTTON_SIZE)
-                                .active(self.search_open)
-                                .tooltip(format!(
-                                    "Search Notes ({})",
-                                    self.config.keybinds.search_notes
-                                ))
-                                .on_click({
-                                    let entity = entity.clone();
-                                    move |_, window, cx| {
-                                        entity.update(cx, |app, cx| {
-                                            app.execute_in_app_action(
-                                                InAppAction::SearchNotes,
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                }),
-                        )
-                        .when(has_undo, |el| {
-                            el.child(
-                                GlassIconButton::new("nav_undo_del", GlassIconKind::Undo, p)
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    GlassIconButton::new("nav_prev", GlassIconKind::ChevronLeft, p)
+                                        .size(BOTTOM_BAR_BUTTON_SIZE)
+                                        .tooltip(format!(
+                                            "Previous Note ({})",
+                                            self.config.keybinds.prev_note
+                                        ))
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            move |_, window, cx| {
+                                                entity.update(cx, |app, cx| {
+                                                    app.step_note_horizontal(-1, window, cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .font(ui_font(false))
+                                        .text_size(px(11.5))
+                                        .text_color(p.secondary_text)
+                                        .child(format!("{} / {}", active_idx + 1, total)),
+                                )
+                                .child(
+                                    GlassIconButton::new("nav_next", GlassIconKind::ChevronRight, p)
+                                        .size(BOTTOM_BAR_BUTTON_SIZE)
+                                        .tooltip(format!(
+                                            "Next Note ({})",
+                                            self.config.keybinds.next_note
+                                        ))
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            move |_, window, cx| {
+                                                entity.update(cx, |app, cx| {
+                                                    app.step_note_horizontal(1, window, cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                                .child(div().w(px(1.0)).h(px(16.0)).mx(px(3.0)).bg(divider_border))
+                                .child(
+                                    GlassIconButton::new("btn_copy", GlassIconKind::Copy, p)
+                                        .size(BOTTOM_BAR_BUTTON_SIZE)
+                                        .tooltip(format!(
+                                            "Copy Note ({})",
+                                            self.config.keybinds.copy_note
+                                        ))
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            move |_, window, cx| {
+                                                entity.update(cx, |app, cx| {
+                                                    app.execute_in_app_action(
+                                                        InAppAction::CopyNote,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    GlassIconButton::new(
+                                        "btn_note_appearance",
+                                        GlassIconKind::Layers,
+                                        p,
+                                    )
                                     .size(BOTTOM_BAR_BUTTON_SIZE)
-                                    .tooltip("Restore Last Deleted Note")
+                                    .active(note_appearance_open)
+                                    .tooltip("Note Appearance")
                                     .on_click({
                                         let entity = entity.clone();
                                         move |_, window, cx| {
                                             entity.update(cx, |app, cx| {
-                                                app.restore_last_deleted_note(window, cx);
+                                                app.open_note_appearance_window_for_active(
+                                                    window, cx,
+                                                );
                                             });
                                         }
                                     }),
-                            )
-                        })
+                                ),
+                        )
                         .child(
-                            GlassIconButton::new("nav_del", GlassIconKind::Trash, p)
-                                .size(BOTTOM_BAR_BUTTON_SIZE)
-                                .tooltip(format!(
-                                    "Delete Note ({})",
-                                    self.config.keybinds.delete_note
-                                ))
-                                .on_click({
-                                    let entity = entity.clone();
-                                    move |_, window, cx| {
-                                        entity.update(cx, |app, cx| {
-                                            app.delete_note_at(active_idx, window, cx);
-                                        });
-                                    }
-                                }),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .pr(px(4.0))
+                                        .font(ui_font(false))
+                                        .text_size(px(11.0))
+                                        .text_color(p.muted_text)
+                                        .child(format!("{words}w · {chars}c")),
+                                )
+                                .child(
+                                    GlassIconButton::new("btn_new", GlassIconKind::Plus, p)
+                                        .size(BOTTOM_BAR_BUTTON_SIZE)
+                                        .tooltip(format!(
+                                            "New Note ({})",
+                                            self.config.keybinds.new_note
+                                        ))
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            move |_, window, cx| {
+                                                entity.update(cx, |app, cx| {
+                                                    app.create_and_focus_new_note(window, cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                                .when(has_undo, |el| {
+                                    el.child(
+                                        GlassIconButton::new(
+                                            "nav_undo_del",
+                                            GlassIconKind::Undo,
+                                            p,
+                                        )
+                                        .size(BOTTOM_BAR_BUTTON_SIZE)
+                                        .tooltip("Restore Last Deleted Note")
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            move |_, window, cx| {
+                                                entity.update(cx, |app, cx| {
+                                                    app.restore_last_deleted_note(window, cx);
+                                                });
+                                            }
+                                        }),
+                                    )
+                                })
+                                .child(
+                                    GlassIconButton::new("nav_del", GlassIconKind::Trash, p)
+                                        .size(BOTTOM_BAR_BUTTON_SIZE)
+                                        .danger(true)
+                                        .tooltip(format!(
+                                            "Delete Note ({})",
+                                            self.config.keybinds.delete_note
+                                        ))
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            move |_, window, cx| {
+                                                entity.update(cx, |app, cx| {
+                                                    app.delete_note_at(active_idx, window, cx);
+                                                });
+                                            }
+                                        }),
+                                ),
                         ),
-                ),
-            )
+                )
         });
 
-        let resize_grip = div()
-            .id("rn_resize_grip")
-            .absolute()
-            .right_0()
-            .bottom_0()
-            .size(px(16.0))
-            .cursor(CursorStyle::ResizeUpLeftDownRight)
-            .on_mouse_down(
+        let resize_handle = |id: &'static str, edge: ResizeEdge| {
+            let base = div().id(id).absolute().cursor(edge.cursor_style()).on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, _| {
-                    this.resizing_drag = true;
-                    this.resize_start_cursor = ev.position;
-                    this.resize_start_size = this.editor_logical_size();
-                    this.clear_all_chrome_overlay_backdrops();
-                    this.hide_all_editor_overlays();
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.start_resize_drag(edge, window, cx);
                 }),
             );
+            match edge {
+                ResizeEdge::North => base
+                    .top_0()
+                    .left(px(RESIZE_CORNER_SIZE))
+                    .right(px(RESIZE_CORNER_SIZE))
+                    .h(px(RESIZE_EDGE_THICKNESS)),
+                ResizeEdge::South => base
+                    .bottom_0()
+                    .left(px(RESIZE_CORNER_SIZE))
+                    .right(px(RESIZE_CORNER_SIZE))
+                    .h(px(RESIZE_EDGE_THICKNESS)),
+                ResizeEdge::West => base
+                    .left_0()
+                    .top(px(RESIZE_CORNER_SIZE))
+                    .bottom(px(RESIZE_CORNER_SIZE))
+                    .w(px(RESIZE_EDGE_THICKNESS)),
+                ResizeEdge::East => base
+                    .right_0()
+                    .top(px(RESIZE_CORNER_SIZE))
+                    .bottom(px(RESIZE_CORNER_SIZE))
+                    .w(px(RESIZE_EDGE_THICKNESS)),
+                ResizeEdge::NorthWest => base.top_0().left_0().size(px(RESIZE_CORNER_SIZE)),
+                ResizeEdge::NorthEast => base.top_0().right_0().size(px(RESIZE_CORNER_SIZE)),
+                ResizeEdge::SouthWest => base.bottom_0().left_0().size(px(RESIZE_CORNER_SIZE)),
+                ResizeEdge::SouthEast => base.bottom_0().right_0().size(px(RESIZE_CORNER_SIZE)),
+            }
+        };
+
+        let resize_handles = [
+            resize_handle("rn_resize_n", ResizeEdge::North),
+            resize_handle("rn_resize_s", ResizeEdge::South),
+            resize_handle("rn_resize_w", ResizeEdge::West),
+            resize_handle("rn_resize_e", ResizeEdge::East),
+            resize_handle("rn_resize_nw", ResizeEdge::NorthWest),
+            resize_handle("rn_resize_ne", ResizeEdge::NorthEast),
+            resize_handle("rn_resize_sw", ResizeEdge::SouthWest),
+            resize_handle("rn_resize_se", ResizeEdge::SouthEast),
+        ];
 
         let note_body = div()
             .overflow_hidden()
@@ -5005,18 +5578,20 @@ impl RapidNotesApp {
                 el.flex_1()
                     .min_h_0()
                     .px(px(NOTE_CONTENT_PADDING))
-                    .py(px(4.0))
+                    .py(px(12.0))
             })
             .when(!docked, |el| el.size_full().p(px(NOTE_CONTENT_PADDING)))
-            .when_some(search_strip, |el, s| el.child(s))
-            .child(
+            .child(if let Some(search_view) = inline_search_view {
+                search_view
+            } else {
                 div()
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .left(px(slide_x))
-                    .child(self.editor.clone()),
-            );
+                    .child(self.editor.clone())
+                    .into_any_element()
+            });
 
         if docked {
             div()
@@ -5027,7 +5602,7 @@ impl RapidNotesApp {
                 .when_some(top_bar, |el, bar| el.child(bar))
                 .child(note_body)
                 .when_some(bottom_bar, |el, bar| el.child(bar))
-                .child(resize_grip)
+                .children(resize_handles)
                 .into_any_element()
         } else {
             div()
@@ -5036,7 +5611,7 @@ impl RapidNotesApp {
                 .child(note_body)
                 .when_some(top_bar, |el, bar| el.child(bar))
                 .when_some(bottom_bar, |el, bar| el.child(bar))
-                .child(resize_grip)
+                .children(resize_handles)
                 .into_any_element()
         }
     }
@@ -5137,11 +5712,13 @@ impl RapidNotesApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        chrome_overlay_colors, chrome_overlay_tint_rgb, compute_chrome_hover,
-        compute_chrome_strip_capture_rects, compute_grid_card_motion, Duration, GlassStyle,
-        GlassTintPreset, GridAnimPhase, GridCloseAction, GridLayout, RapidNotesApp,
-        BOTTOM_BAR_HEIGHT, GRID_CARD_GAP, GRID_FLYOUT_CLOSE_SECS, GRID_FLYOUT_MAX_STAGGER_SECS,
-        GRID_FLYOUT_OPEN_SECS, GRID_OUTER_PAD, TOP_BAR_HEIGHT,
+        build_search_highlight_runs, chrome_overlay_colors, chrome_overlay_tint_rgb,
+        compute_chrome_hover, compute_chrome_strip_capture_rects, compute_grid_card_motion,
+        compute_resize_rect, notes::Note, rgba_u8, search_matching_note_indices, Duration,
+        GlassStyle, GlassTintPreset, GridAnimPhase, GridCloseAction, GridLayout, RapidNotesApp,
+        ResizeEdge, BOTTOM_BAR_HEIGHT, GRID_CARD_GAP, GRID_FLYOUT_CLOSE_SECS,
+        GRID_FLYOUT_MAX_STAGGER_SECS, GRID_FLYOUT_OPEN_SECS, GRID_OUTER_PAD, TOP_BAR_HEIGHT,
+        WINDOW_MAX_HEIGHT, WINDOW_MAX_WIDTH, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH,
     };
     use std::time::Instant;
 
@@ -5541,5 +6118,177 @@ mod tests {
         assert_eq!(bot_crop, [105, 577, 695, 635]);
         assert_eq!(bot_cap, [105, 559, 695, 635]);
         assert!(bot_cap[1] < bot_crop[1] && bot_cap[1] > win_rect[1]);
+    }
+
+    #[test]
+    fn test_should_auto_center_delay_and_guards() {
+        assert!(!RapidNotesApp::should_auto_center(
+            false,
+            60,
+            false,
+            Some(Duration::from_secs(120))
+        ));
+        assert!(!RapidNotesApp::should_auto_center(
+            true,
+            60,
+            true,
+            Some(Duration::from_secs(120))
+        ));
+        assert!(!RapidNotesApp::should_auto_center(true, 60, false, None));
+        assert!(!RapidNotesApp::should_auto_center(
+            true,
+            60,
+            false,
+            Some(Duration::from_secs(59))
+        ));
+        assert!(RapidNotesApp::should_auto_center(
+            true,
+            60,
+            false,
+            Some(Duration::from_secs(60))
+        ));
+        assert!(RapidNotesApp::should_auto_center(
+            true,
+            15,
+            false,
+            Some(Duration::from_secs(30))
+        ));
+    }
+
+    #[test]
+    fn test_compute_resize_rect_all_edges_and_corners() {
+        // 1.0x scale: 580x440 starting at (100, 120) -> [100, 120, 680, 560]
+        let rect = [100, 120, 680, 560];
+        let size_l = [580.0, 440.0];
+
+        // East-only drag (+40px X, +90px Y ignored)
+        let (sz, pos, px_sz) =
+            compute_resize_rect(ResizeEdge::East, rect, size_l, [680, 300], [720, 390], 1.0);
+        assert_eq!(sz, [620.0, 440.0]);
+        assert_eq!(pos, [100, 120]);
+        assert_eq!(px_sz, [620, 440]);
+
+        // South-only drag (+90px X ignored, +50px Y)
+        let (sz, pos, px_sz) =
+            compute_resize_rect(ResizeEdge::South, rect, size_l, [300, 560], [390, 610], 1.0);
+        assert_eq!(sz, [580.0, 490.0]);
+        assert_eq!(pos, [100, 120]);
+        assert_eq!(px_sz, [580, 490]);
+
+        // West-only drag (-40px X widens and shifts left while pinning right=680), clamped to min
+        let (sz, pos, _) =
+            compute_resize_rect(ResizeEdge::West, rect, size_l, [100, 300], [60, 340], 1.0);
+        assert_eq!(sz, [620.0, 440.0]);
+        assert_eq!(pos, [60, 120]);
+        assert_eq!(pos[0] + sz[0] as i32, rect[2]);
+
+        let (sz_min, pos_min, _) = compute_resize_rect(
+            ResizeEdge::West,
+            rect,
+            size_l,
+            [100, 300],
+            [900, 300],
+            1.0,
+        );
+        assert_eq!(sz_min, [WINDOW_MIN_WIDTH, 440.0]);
+        assert_eq!(pos_min, [680 - WINDOW_MIN_WIDTH as i32, 120]);
+
+        // North-only drag (+30px Y shrinks and shifts top while pinning bottom=560), clamped to min
+        let (sz, pos, _) =
+            compute_resize_rect(ResizeEdge::North, rect, size_l, [300, 120], [380, 150], 1.0);
+        assert_eq!(sz, [580.0, 410.0]);
+        assert_eq!(pos, [100, 150]);
+        assert_eq!(pos[1] + sz[1] as i32, rect[3]);
+
+        let (sz_n_min, pos_n_min, _) = compute_resize_rect(
+            ResizeEdge::North,
+            rect,
+            size_l,
+            [300, 120],
+            [300, 900],
+            1.0,
+        );
+        assert_eq!(sz_n_min, [580.0, WINDOW_MIN_HEIGHT]);
+        assert_eq!(pos_n_min, [100, 560 - WINDOW_MIN_HEIGHT as i32]);
+
+        // NorthWest & SouthEast corners with 1.5x HiDPI scale
+        let rect_hidpi = [150, 180, 1020, 840]; // 580*1.5=870, 440*1.5=660
+        let (sz_nw, pos_nw, px_nw) = compute_resize_rect(
+            ResizeEdge::NorthWest,
+            rect_hidpi,
+            size_l,
+            [150, 180],
+            [120, 150], // -30px / 1.5 = -20 logical each axis -> 600x460
+            1.5,
+        );
+        assert_eq!(sz_nw, [600.0, 460.0]);
+        assert_eq!(px_nw, [900, 690]);
+        assert_eq!(pos_nw, [1020 - 900, 840 - 690]);
+
+        let (sz_se_max, pos_se_max, _) = compute_resize_rect(
+            ResizeEdge::SouthEast,
+            rect_hidpi,
+            size_l,
+            [1020, 840],
+            [4000, 4000],
+            1.5,
+        );
+        assert_eq!(sz_se_max, [WINDOW_MAX_WIDTH, WINDOW_MAX_HEIGHT]);
+        assert_eq!(pos_se_max, [150, 180]);
+
+        // Non-zero Win32 frame overhead: 580x440 logical client inside [100, 120, 696, 576] (16px border overhead)
+        let framed_rect = [100, 120, 696, 576];
+        let (sz_w0, pos_w0, px_w0) =
+            compute_resize_rect(ResizeEdge::West, framed_rect, size_l, [100, 300], [100, 300], 1.0);
+        assert_eq!(sz_w0, size_l);
+        assert_eq!(pos_w0, [100, 120]);
+        assert_eq!(px_w0, [596, 456]);
+
+        let (sz_w1, pos_w1, px_w1) =
+            compute_resize_rect(ResizeEdge::West, framed_rect, size_l, [100, 300], [60, 300], 1.0);
+        assert_eq!(sz_w1, [620.0, 440.0]);
+        assert_eq!(pos_w1, [60, 120]);
+        assert_eq!(px_w1, [636, 456]);
+        assert_eq!(pos_w1[0] + px_w1[0], framed_rect[2]);
+    }
+
+    #[test]
+    fn test_search_matching_note_indices_and_highlight_runs() {
+        let notes = vec![
+            Note {
+                filename: "n1.md".to_string(),
+                content: "First note\nCoffee beans".to_string(),
+                modified_epoch: 0,
+                dirty: false,
+            },
+            Note {
+                filename: "n2.md".to_string(),
+                content: "Second note\nGroceries".to_string(),
+                modified_epoch: 0,
+                dirty: false,
+            },
+            Note {
+                filename: "n3.md".to_string(),
+                content: "COFFEE recipe — café".to_string(),
+                modified_epoch: 0,
+                dirty: false,
+            },
+        ];
+
+        assert_eq!(search_matching_note_indices(&notes, ""), vec![0, 1, 2]);
+        assert_eq!(search_matching_note_indices(&notes, "   "), vec![0, 1, 2]);
+        assert_eq!(search_matching_note_indices(&notes, "coffee"), vec![0, 2]);
+        assert_eq!(search_matching_note_indices(&notes, "missing"), Vec::<usize>::new());
+
+        let base = rgba_u8(240, 240, 240, 255);
+        let hl = rgba_u8(255, 255, 255, 42);
+        let line = "Drink Coffee and coffee — café";
+        let runs = build_search_highlight_runs(line, "coffee", "Courier New", base, hl);
+        let total_len: usize = runs.iter().map(|r| r.len).sum();
+        assert_eq!(total_len, line.len());
+        assert_eq!(runs.len(), 5);
+        assert_eq!(runs[1].background_color, Some(hl));
+        assert_eq!(runs[3].background_color, Some(hl));
+        assert_eq!(runs[0].background_color, None);
     }
 }

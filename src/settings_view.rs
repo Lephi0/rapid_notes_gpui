@@ -1,4 +1,7 @@
-use crate::config::{AppConfig, KeybindSlot, NoteThemeOverride, OpenMonitor, ScrollModifier};
+use crate::config::{
+    AppConfig, KeybindSlot, NoteThemeOverride, OpenMonitor, ScrollModifier,
+    MAX_AUTO_CENTER_DELAY_SECS, MIN_AUTO_CENTER_DELAY_SECS,
+};
 use crate::keybinds::capture_shortcut_from_keystroke;
 use gpui::{
     AnyElement, App, AppContext as _, Entity, FocusHandle, Focusable, InteractiveElement,
@@ -92,6 +95,8 @@ pub enum SettingsAction {
     SetOpenMonitor(OpenMonitor),
     ToggleStartHidden(bool),
     ToggleHideOnFocusLoss(bool),
+    ToggleAutoCenter(bool),
+    SetAutoCenterDelaySecs(u32),
     ToggleAutoDeleteEmpty(bool),
     SetTintPreset(gpui_glass_ui::GlassTintPreset),
     SetTintColor(Option<[u8; 3]>),
@@ -1112,6 +1117,49 @@ impl SettingsWindowView {
                             }
                         }),
                     )
+                    .child(
+                        GlassToggleRow::new(
+                            "rn_sys_auto_center",
+                            "Auto-Center After Delay",
+                            cfg.auto_center_enabled,
+                            p,
+                        )
+                        .subtitle("Re-center window when reopened after being hidden past the delay")
+                        .on_toggle({
+                            let on_action = on_action.clone();
+                            move |next, window, cx| {
+                                on_action(SettingsAction::ToggleAutoCenter(next), window, cx);
+                            }
+                        }),
+                    )
+                    .when(cfg.auto_center_enabled, |el| {
+                        let max_slider_secs = (MAX_AUTO_CENTER_DELAY_SECS as f32).min(600.0);
+                        el.child(div().h(px(4.0))).child(
+                            GlassSliderRow::new(
+                                "slider_auto_center_delay",
+                                "Auto-Center Delay",
+                                (cfg.auto_center_delay_secs as f32).clamp(
+                                    MIN_AUTO_CENTER_DELAY_SECS as f32,
+                                    max_slider_secs,
+                                ),
+                                MIN_AUTO_CENTER_DELAY_SECS as f32,
+                                max_slider_secs,
+                                5.0,
+                                " s",
+                                p,
+                            )
+                            .on_change({
+                                let on_action = on_action.clone();
+                                move |secs, window, cx| {
+                                    on_action(
+                                        SettingsAction::SetAutoCenterDelaySecs(secs.round() as u32),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                    })
                     .child(
                         GlassToggleRow::new(
                             "rn_sys_auto_del",

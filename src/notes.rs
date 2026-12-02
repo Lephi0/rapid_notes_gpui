@@ -23,6 +23,7 @@ impl Note {
     }
 
     /// Returns a compact single-line excerpt for search result jump pills.
+    #[allow(dead_code)]
     pub fn compact_excerpt(&self, max_chars: usize) -> String {
         let first = self
             .content

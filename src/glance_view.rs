@@ -182,6 +182,7 @@ pub fn render_glance_card_surface(
                                         )
                                         .size(28.0)
                                         .icon_size(14.0)
+                                        .danger(true)
                                         .tooltip("Delete Note")
                                         .on_click(move |_, _, cx| {
                                             cx.stop_propagation();
@@ -196,8 +197,8 @@ pub fn render_glance_card_surface(
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .px(px(16.0))
-                        .py(px(4.0))
+                        .px(px(32.0))
+                        .py(px(8.0))
                         .overflow_hidden()
                         .flex()
                         .flex_col()
